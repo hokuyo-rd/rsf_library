@@ -4,7 +4,7 @@
 # Standalone build:
 #   cmake -S rsf_library -B build && cmake --build build
 #
-# It is also pulled in by the hokuyo_rsf ament package through add_subdirectory,
+# It is also pulled in by the rsf_node2 ament package through add_subdirectory,
 # in which case RSF_BUILD_EXAMPLES / RSF_BUILD_TESTS are set by the parent.
 
 cmake_minimum_required(VERSION 3.14)

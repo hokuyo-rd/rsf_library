@@ -40,7 +40,7 @@ cmake --build build --config Release
 
 | 実行ディレクトリ | 成果物の場所 | 生成される .sln |
 | --- | --- | --- |
-| `hokuyo_rsf` | `build\rsf_library\Release\` | `build\hokuyo_rsf.sln` |
+| `hokuyo_rsf`（リポジトリのルート） | `build\rsf_library\Release\` | `build\rsf_node2.sln` |
 | `hokuyo_rsf\rsf_library` | `build\Release\` | `build\rsf_library.sln` |
 
 テストと実行:
@@ -83,11 +83,11 @@ cmake --build build
 
 ### ROS 2 パッケージの一部として
 
-`hokuyo_rsf` の `CMakeLists.txt` から `add_subdirectory` されるので、通常のビルドに含まれます。
+リポジトリルートの `CMakeLists.txt`（ROS 2 パッケージ `rsf_node2`）から `add_subdirectory` されるので、通常のビルドに含まれます。
 
 ```bash
-colcon build --symlink-install --packages-select hokuyo_rsf
-ros2 run hokuyo_rsf rsf_driver --host 192.168.0.100
+colcon build --symlink-install --packages-select rsf_node2
+ros2 run rsf_node2 rsf_driver --host 192.168.0.100
 ```
 
 ## サンプル
@@ -232,8 +232,8 @@ client.disconnect();
 
 ```bash
 # Linux / ROS 2 環境
-ros2 run hokuyo_rsf rsf_mock_sensor --port 10940 &
-ros2 run hokuyo_rsf rsf_driver --host 127.0.0.1
+ros2 run rsf_node2 rsf_mock_sensor --port 10940 &
+ros2 run rsf_node2 rsf_driver --host 127.0.0.1
 ```
 
 | オプション | 説明 |
