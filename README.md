@@ -1,0 +1,519 @@
+# rsf_library
+
+RSF-X001 自己位置推定センサ用の、ROS に依存しない C++17 ネイティブクライアントライブラリです。
+プロトコルは「RSF-X001 通信仕様書」(C-42-04636) に基づいています。
+
+`rsf_library` はコアライブラリ、`rsf_driver` は受信データを流し続けるサンプルアプリケーションです。
+
+## 構成
+
+依存の向きは一方向で、下の層は上の層を知りません。ROS も標準出力も、コアライブラリには一切入りません。
+
+| レイヤ | ファイル | 役割 |
+| --- | --- | --- |
+| 基礎 | `byte_order.hpp`, `crc.hpp`, `time.hpp` | エンディアン非依存の読み書き、CRC-16/CCITT、UNIX 時刻 |
+| プロトコル定義 | `protocol.hpp` | 定数・列挙・ヘッダの符号化/復号・コマンド生成 |
+| データ型 | `types.hpp` | 復号後のプレーンなデータ構造 |
+| ペイロード復号 | `decoder.hpp` | バイト列 → `types.hpp` の構造体 |
+| ペイロード生成 | `encoder.hpp` | `types.hpp` の構造体 → バイト列（復号の逆。実機が無いときに使う） |
+| フレーミング | `frame_parser.hpp` | バイトストリーム → フレーム（再同期・CRC 検証つき） |
+| 通信 | `tcp_socket.hpp` | POSIX / Winsock 両対応の TCP クライアント |
+| 統合 | `client.hpp` | 接続管理・コマンド送信・コールバック配信 |
+
+`FrameParser` はソケットから切り離してあるので、TCP 以外（記録ファイルの再生、WebSocket 中継など）でも
+そのまま使えます。
+
+## ビルド
+
+### Windows 11 + Visual Studio 2022
+
+「C++ によるデスクトップ開発」ワークロードが入っていれば、追加のインストールは不要です。
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+**リポジトリのルート (`hokuyo_rsf`) と `rsf_library` のどちらから実行しても通ります。**
+ルートから実行した場合、ROS 環境が無ければ自動的に rsf_library だけをビルドします
+（ROS ノードはスキップされ、その旨が構成時に表示されます）。
+
+| 実行ディレクトリ | 成果物の場所 | 生成される .sln |
+| --- | --- | --- |
+| `hokuyo_rsf` | `build\rsf_library\Release\` | `build\hokuyo_rsf.sln` |
+| `hokuyo_rsf\rsf_library` | `build\Release\` | `build\rsf_library.sln` |
+
+テストと実行:
+
+```powershell
+ctest --test-dir build -C Release
+.\build\Release\rsf_driver.exe --help              # rsf_library から実行した場合
+.\build\Release\rsf_driver.exe --host 192.168.0.100
+```
+
+Debug ビルドは `--config Debug` に変えるだけです（再構成は不要）。
+生成された `.sln` をそのまま Visual Studio で開いてビルド・デバッグすることもできます。
+
+#### Visual Studio でフォルダとして開く場合
+
+`CMakePresets.json` も用意してあるので、**「ローカル フォルダーを開く」** で `rsf_library` を開けば
+構成の選択（`Visual Studio 2022 (x64)` / `Ninja Release (x64)`）とビルドが IDE から行えます。
+スタートアップ項目に `rsf_driver.exe` を選べば F5 で実行できます。
+
+Ninja 構成は上記コマンドより構成が大幅に速い（約 170 秒 → 約 35 秒）ので、コマンドラインで
+繰り返しビルドする場合は **開発者用コマンド プロンプト for VS 2022** から次を使ってください。
+
+```powershell
+cmake --preset ninja-release
+cmake --build --preset ninja-release
+```
+
+> **注意:** MSBuild は長いパスで `MSB6003` エラーを出すことがあります。リポジトリを
+> `C:\Users\...\Downloads\...` のような深い階層に置いている場合は、`C:\work\` などに移すか
+> Ninja を使ってください。
+
+### 単体（ROS 不要、Linux / macOS）
+
+```bash
+cmake -S rsf_library -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/rsf_library_tests      # ユニットテスト
+./build/rsf_driver --help
+```
+
+### ROS 2 パッケージの一部として
+
+`hokuyo_rsf` の `CMakeLists.txt` から `add_subdirectory` されるので、通常のビルドに含まれます。
+
+```bash
+colcon build --symlink-install --packages-select hokuyo_rsf
+ros2 run hokuyo_rsf rsf_driver --host 192.168.0.100
+```
+
+## サンプル
+
+| 実行ファイル | 役割 |
+| --- | --- |
+| `rsf_driver` | センサに接続してデータを受信し、状況を表示し続けるクライアント |
+| `rsf_mock_sensor` | センサの代わりに合成データを流す疑似センサ。[実機なしで動かす](#実機なしで動かす)を参照 |
+
+2 つを組み合わせれば、実機が無くても一連の動作を確認できます。
+
+## rsf_driver
+
+接続 → `START_STREAMING` → `START_RSF` を実行し、受信状況を**その場で更新される表示**で見せます。
+IMU やオドメトリは 1000 Hz で届くので、流しっぱなしにすると読めません。データタイプごとに
+1 行を割り当てて、最新値・受信レート・累計件数をその行の上に上書きしていきます。
+
+```
+rsf_driver 0.1.0   192.168.0.100:10940   up 00:01:23
+  state    connected     layout  header=little crc=big length=excludes-crc
+  traffic     8.95 MB/s   total    16.18 MB   frames 3485
+  errors   crc 0   resync 0   decode 0   reconnects 0
+
+  DATA TYPE              RATE      COUNT  LATEST
+  FIX                  1.0 Hz         83  lat=  35.6812362 deg  lon=  139.7671248 deg  alt=40.500 m (WGS84)
+        status=2 gbas-fix   service=GPS|GLONASS   cov-type=3 known
+        cov=[2.500 0.000 0.000 | 0.000 2.500 0.000 | 0.000 0.000 9.000] m^2 (ENU n/e/u)
+  GGA                  1.0 Hz         83  id="$GPGGA" quality=4 rtk-fixed sats=21 hdop=0.80 diff-age=3 s station="0123"
+        utc=123519.000 (hhmmss 12:35:19.000)
+        lat=  3540.8741700 N =   35.6812362 deg   lon= 13946.0274900 E =   139.7671248 deg
+        alt=40.500 M (MSL)   undulation=36.700 M (geoid separation)
+  RMC                  1.0 Hz         83  id="$GPRMC" mode=R rtk-fixed status=V date="120326" = 2026-03-12
+        utc=123519.000 (hhmmss 12:35:19.000)
+        lat=    35.6812362 N =   35.6812362 deg   lon=   139.7671248 E =   139.7671248 deg
+        speed=10.000 kn = 5.14 m/s   track=92.50 deg   mag-var=7.500 W
+  ZDA                  1.0 Hz         83  id="$GPZDA" date=2026-03-12 utc=45296 s (12:34:56) tz=+00:00
+  HOKUYO_CLOUD2       20.0 Hz       1660  points= 28800  z=[ -2.00   2.00]  stamp=1787021374.329
+  IMU               1000.0 Hz      83000  w=(  0.097   0.020   0.300) a=(  0.100   0.000   9.810)
+  SWITCH_ODOM       1000.0 Hz      83000  pos=(   -2.23     9.75    0.35) rpy=( 0.000  0.000  1.796) v= 1.50 w= 0.000
+  SWITCH_ODOM_STATE 1000.0 Hz      83000  normal                   (normal)
+  SWITCH_ODOM_TYPE  1000.0 Hz      83000  LIO (switch)             (using LIO)
+  DIAGNOSTICS_ARRAY    1.0 Hz         83  v1.0.3 SN000042 healthy 47C cpu=33% up=83s odom=normal/LIO gnss=good/GNSS
+
+  [   12.345] INFO     connected to 192.168.0.100:10940
+```
+
+まだ 1 件も届いていないデータタイプは行が出ません。**どのデータが来ていて、どれが来ていないか**が
+一目で分かるので、接続確認やレートの検証にはこの形が向いています。
+
+```bash
+rsf_driver [--host 192.168.0.100] [--port 10940] [--refresh 200] [--scroll]
+           [--inplace] [--decimate 100] [--no-rsf]
+           [--duration SECONDS] [--layout auto|spec|legacy]
+```
+
+| オプション | 説明 |
+| --- | --- |
+| `--compact` | GNSS 系（GGA / RMC / ZDA / FIX）も 1 行に要約する。既定は全フィールド展開 |
+| `--refresh MS` | 再描画の周期（既定 200 ms）。値を小さくしても受信処理には影響しません |
+| `--scroll` | 上書きせず、1 メッセージ 1 行で流し続ける従来の表示 |
+| `--inplace` | リダイレクト先でも上書き表示を強制する |
+| `--decimate N` | `--scroll` 時のみ有効。1000 Hz のデータを N 個に 1 個だけ表示（既定 100） |
+
+### NMEA 電文の詳細表示
+
+GGA / RMC / ZDA / FIX は、**そのデータタイプの行の位置にそのまま展開されます**（既定で有効）。
+1 行の要約では入りきらない項目 — 測位時刻、方位記号、単位文字、ジオイド高、補正情報経過時間、
+基準局 ID、磁気偏差とその方向、ナビゲーションステータス、共分散行列、タイムゾーン — を
+すべて出します。行の先頭は該当タイプの `LATEST` 列に入り、残りは直下に続きます。
+
+`--scroll` 併用時も同じ形で、電文が届いた位置にそのまま複数行で出力されます。
+
+```
+[    0.010] GGA                id="$GPGGA" quality=4 rtk-fixed sats=21 hdop=0.80 diff-age=3 s station="0123"
+             utc=123519.000 (hhmmss 12:35:19.000)
+             lat=  3540.8741700 N =   35.6812362 deg   lon= 13946.0274900 E =   139.7671248 deg
+             alt=40.500 M (MSL)   undulation=36.700 M (geoid separation)
+```
+
+生値と解釈値を併記しています。GGA の緯度経度は `ddmm.mmmm` 形式なので 10 進度への変換値を、
+RMC の `date` は `ddmmyy` なので暦日を、コード値には名前（`quality=4 rtk-fixed`、
+`mode=R rtk-fixed`、`service=GPS|GLONASS`）を並べて表示します。
+
+要約 1 行に戻したい場合は `--compact` を付けてください。
+
+> **UTC 時刻の解釈について:** 仕様書 3.8.4 / 3.8.5 は GGA・RMC の `utc second` を「s」としか
+> 書いておらず、NMEA の `hhmmss.ss` 形式なのか秒数なのかが確定できません。そのため**生値を
+> 必ず表示**したうえで、86400 以上なら `hhmmss`、未満なら 1 日の経過秒として解釈した値を
+> 併記しています。実機の値を見て、どちらが正しいかを確認してください。
+
+**出力をファイルやパイプにリダイレクトした場合は、自動的に `--scroll` に切り替わります。**
+上書き表示はエスケープシーケンスを使うため、そのままログに落とすと読めなくなるためです。
+（`--inplace` を付ければ強制できます。）
+
+表示行は端末幅に合わせて切り詰められるので、折り返しで表示が崩れることはありません。
+幅 120 桁あれば全項目が収まります。
+
+## 使い方
+
+```cpp
+#include "rsf/rsf.hpp"
+
+rsf::ClientConfig config;
+config.host = "192.168.0.100";
+
+rsf::ClientCallbacks callbacks;
+callbacks.on_odometry = [](const rsf::Odometry& odom) {
+  // odom.source が kSwitchOdom / kUtmOdom / kLioOdom のどれかを示す
+};
+callbacks.on_point_cloud = [](const rsf::PointCloud& cloud) {
+  // cloud.points は POINTXYZIT の配列
+};
+
+rsf::Client client(config, callbacks);
+client.connect();
+while (running) {
+  client.spinOnce(std::chrono::milliseconds(100));   // コールバックはこのスレッドで呼ばれる
+}
+client.disconnect();
+```
+
+`client.start()` を使えば内部スレッドで同じループを回します。アプリ側にループがある場合
+（ROS ノード、Web サーバのイベントループなど）は `spinOnce()` を直接呼ぶ形が扱いやすいです。
+
+## 実機なしで動かす
+
+センサが手元に無くても、クライアント側の開発とテストは一通り行えます。付属の疑似センサ
+`rsf_mock_sensor` を使う方法と、フレームを自分で組み立てる方法の 2 つがあります。
+
+### 疑似センサ rsf_mock_sensor を使う
+
+`rsf_driver` と同じディレクトリにビルドされます。TCP で待ち受け、仕様書の表 3-3 の頻度で
+**全 15 データタイプ**の合成データを流します。
+
+```powershell
+# 端末 1: 疑似センサを起動
+.\build\Release\rsf_mock_sensor.exe --port 10940
+
+# 端末 2: クライアントを繋ぐ
+.\build\Release\rsf_driver.exe --host 127.0.0.1 --port 10940
+```
+
+```bash
+# Linux / ROS 2 環境
+ros2 run hokuyo_rsf rsf_mock_sensor --port 10940 &
+ros2 run hokuyo_rsf rsf_driver --host 127.0.0.1
+```
+
+| オプション | 説明 |
+| --- | --- |
+| `--port PORT` | 待ち受けポート（既定 10940） |
+| `--rate FACTOR` | 全体の出力レートを倍率で変える。`--rate 0.05` で 20 分の 1 になり、1 件ずつ目で追える |
+| `--points N` | 1 スキャンあたりの点数（既定 28800） |
+| `--layout spec\|legacy` | 送出するフレーム形式。クライアント側の自動判定を試すのに使う |
+| `--drop-crc N` | N フレームに 1 回 CRC を壊す。クライアントの再同期処理を試すのに使う |
+
+コマンドも解釈します。`START_STREAMING` を受け取るまで何も送らず、`START_RSF` を受け取ってから
+位置推定データを流し始めます（仕様書 3.4 の状態遷移）。受け取ったコマンドには ACK を返します。
+
+```
+waiting for a client on port 10940...
+client connected
+received START_STREAMING
+received START_RSF
+```
+
+使いどころの例:
+
+- **クライアントの受信処理を先に作る** — センサの手配を待たずに進められます
+- **再同期処理の確認** — `--drop-crc 50` で壊れたフレームを混ぜ、`rsf_driver` の `errors` 行に
+  CRC エラーと resync が増えること、それでも受信が続くことを確認できます
+- **形式の自動判定の確認** — `--layout legacy` で起動し、クライアントが latch する形式を見ます
+- **3D Viewer の描画確認** — 円を描いて移動する自己位置と、回転する点群が出ます
+
+> **注意:** 高頻度ストリームは 20 Hz のティックごとにまとめ送りしています。Windows ではスリープの
+> 分解能の関係で、1000 Hz 指定でも実測 700〜800 Hz 程度になります。レートの厳密な再現が要る場合は
+> ティック間隔の制御を書き換えてください。
+
+### フレームを自分で作る
+
+疑似センサや単体テストの中身は、次の 4 ステップです。
+
+```cpp
+#include "rsf/rsf.hpp"
+
+// 1. 型付きの構造体に値を入れる
+rsf::Odometry odometry;
+odometry.position.x = 1.5f;
+odometry.position.y = -2.5f;
+odometry.orientation.w = 1.0f;
+odometry.linear_velocity.x = 2.0f;
+
+// 2. ペイロードに変換する（仕様書どおりの 340 byte になる）
+std::vector<std::uint8_t> payload;
+rsf::encode::odometry(odometry, payload);
+
+// 3. ヘッダと CRC を付けてフレームにする
+std::vector<std::uint8_t> frame;
+rsf::encodeFrame(rsf::MessageType::kData,
+                 static_cast<std::uint8_t>(rsf::DataType::kSwitchOdom),
+                 rsf::Timestamp::now(),
+                 /*sequence=*/1,
+                 payload.data(), payload.size(),
+                 rsf::specificationLayout(),   // または rsf::legacyLayout()
+                 frame);
+
+// 4. あとは送るだけ
+send(socket, frame.data(), frame.size(), 0);
+```
+
+`rsf::encode::*` は `rsf::decode::*` の逆関数で、`odometry` `pointCloud` `navSatFix` `gga`
+`rmc` `zda` `imu` `diagnostics` `text` が揃っています。フィールドの並び順とバイト数は
+往復テスト（encode → decode で元の値に戻ること）で固定してあるので、オフセットを自分で
+数える必要はありません。
+
+ソケットを介さずに `FrameParser` へ直接流し込むこともできます。受信処理のテストはこの形が
+一番手軽です。
+
+```cpp
+rsf::FrameParser parser;
+parser.append(frame.data(), frame.size());
+
+rsf::FrameView view;
+while (parser.next(view)) {
+  if (view.dataType() == rsf::DataType::kSwitchOdom) {
+    rsf::Odometry decoded;
+    rsf::decode::odometry(view.payload, view.payload_size, decoded);
+  }
+}
+```
+
+仕様書に無い並びを試したい場合や、壊れたペイロードを作りたい場合は `rsf::ByteWriter` で
+バイト単位に組めます（`ByteReader` の逆で、値を追記していきます）。
+
+```cpp
+std::vector<std::uint8_t> payload;
+rsf::ByteWriter w(payload);
+w.fixedString("$GPZDA", 6);   // 終端文字なしの固定長フィールド
+w.u32(45296);                 // utc seconds
+w.u8(12);                     // day
+w.u8(3);                      // month
+w.u16(2026);                  // year
+w.i8(0);                      // タイムゾーン（時）
+w.u8(0);                      // タイムゾーン（分）
+```
+
+### 疑似センサを自作する
+
+用途に合わせて作り直す場合は [`examples/rsf_mock_sensor.cpp`](examples/rsf_mock_sensor.cpp) を
+下敷きにしてください。構造は次の 3 つだけです。
+
+1. **待ち受けと送信** — 素の TCP ソケット。`MockSensor::listen()` / `accept()` / `writeAll()`
+2. **コマンド受信** — クライアントと同じ `rsf::FrameParser` でコマンドを解析し、状態を変える。
+   自作する場合もここは使い回せます（`MockSensor::pollCommands()`）
+3. **データ生成** — `make*()` 群が `types.hpp` の構造体を作り、`rsf::encode::*` が
+   ペイロードにする
+
+データタイプを 1 つ足すには、生成関数を書いて送出ループに 1 行足すだけです。
+
+```cpp
+rsf::encode::imu(makeImu(t), payload);
+sensor.send(rsf::DataType::kImu, payload, stamp);
+```
+
+記録したデータを再生する疑似センサにしたい場合は、`make*()` の代わりにファイルから
+読んだ値を構造体に詰めれば、残りの経路はそのまま使えます。
+
+### テストの中で使う
+
+ソケットまで含めた疎通を検証したい場合は、テスト内の `MockSensor`
+（[`tests/test_rsf_library.cpp`](tests/test_rsf_library.cpp) の `testClientOverLoopback`）が
+最小の実装例です。127.0.0.1 の空きポート（ポート 0 を bind して OS に選ばせる）で待ち受け、
+フレームを送り、クライアントが返してきたコマンドを検証します。テストが待ち続けないよう、
+accept にタイムアウトを入れてあります。
+
+## 仕様書と実機ファームウェアの差異について
+
+仕様書 C-42-04636 と、既存の `hokuyo_spel_master` ドライバ（実機で動作していた実装）とで、
+記述が食い違う箇所が 3 つあります。**どちらが実機の動作かは未確認**のため、
+両方を受け付けたうえで、実際に届いたフレームから判定する作りにしています。
+
+| 箇所 | 仕様書 | 既存ドライバ | 本ライブラリの扱い |
+| --- | --- | --- | --- |
+| ヘッダ数値のバイトオーダー | リトルエンディアン (3.1) | ネットワークバイトオーダー | CRC が一致する方を自動判定 |
+| メッセージ長 `length` | CRC 部を含まない (3.1) | CRC 部を含む | 同上 |
+| 点群ペイロード | `24 byte × N` のみ (3.8.2) | 先頭に点数 (Uint32) が付く | 長さから一意に判別（`4 + 24N` は 24 の倍数にならないため衝突しない） |
+
+`FrameParser` は 8 通りの組み合わせを CRC で検証し、3 フレーム連続で一致した形式を採用して以後は
+その形式のみで解釈します（`ParserOptions::layout_confirmations`）。
+
+受信だけでは判定できないケースが 1 つあります。起動直後、こちらが送る `START_STREAMING` の形式が
+実機と違うとセンサが応答せず、ストリームが始まらないため判定材料がありません。この場合
+`Client` は `layout_probe_interval`（既定 750 ms）ごとに形式を変えて起動コマンドを再送します。
+
+**実機で形式が確定したら、production では自動判定を切って固定することを推奨します。**
+そのほうが、通信異常を別形式として解釈してしまう余地がなくなり、異常が異常として現れます。
+
+```cpp
+config.parser.layout = rsf::specificationLayout();  // または rsf::legacyLayout()
+config.parser.auto_detect_layout = false;
+```
+
+`rsf_driver --layout spec` / `--layout legacy` で、どちらが実機の形式かを確認できます。
+
+## 将来の 3D Viewer (Web) に向けて
+
+- コアライブラリは ROS にもレンダリングにも依存しないので、ビューワのバックエンド
+  （TCP → WebSocket 中継サーバなど）にそのまま組み込めます。
+- `types.hpp` の構造体はプレーンなデータのみで、JSON 化や GPU バッファへの転送が容易です。
+  `PointCloud::points` は 24 byte 固定長の配列なので、そのままバイナリで転送できます。
+- `ClientCallbacks::on_frame` で復号前の生フレームを取得できます。記録や、フレームをそのまま
+  中継したい場合に使います。
+- `FrameParser` は入力がバイト列であればよいので、WebAssembly ビルドでも動作します
+  （ソケット層 `tcp_socket.*` のみプラットフォーム依存）。
+- GNSS の緯度経度は `NavSatFix`（10 進度）と `GgaSentence`（`ddmm.mmmm`、`latitudeDegrees()` で
+  10 進度に変換）の 2 系統があります。地図表示には 10 進度を使ってください。
+
+## 単体テスト
+
+テストは [`tests/test_rsf_library.cpp`](tests/test_rsf_library.cpp) の 1 ファイルだけで、
+外部のテストフレームワークには依存していません。ビルドすると `rsf_library_tests` が生成されます。
+
+### 実行
+
+```powershell
+# Windows (rsf_library からビルドした場合)
+ctest --test-dir build -C Release
+.\build\Release\rsf_library_tests.exe          # 直接実行
+
+# Windows (リポジトリのルートからビルドした場合)
+.\build\rsf_library\Release\rsf_library_tests.exe
+```
+
+```bash
+# Linux / macOS
+ctest --test-dir build
+./build/rsf_library_tests
+```
+
+成功時の出力:
+
+```
+339 checks, 0 failures
+```
+
+失敗すると、失敗したチェックの位置と式がそのまま出て、終了コードが 1 になります。
+
+```
+FAIL .../tests/test_rsf_library.cpp:198: odometry.position.x ~= 1.5
+339 checks, 1 failures
+```
+
+ctest からは 1 つのテストとして登録されているので、内訳を見たいときは `--output-on-failure` を
+付けるか、実行ファイルを直接叩いてください。
+
+```powershell
+ctest --test-dir build -C Release --output-on-failure
+```
+
+テストを含めたくない場合は `-DRSF_BUILD_TESTS=OFF` を付けて構成します。
+
+### 検証している内容
+
+| テスト関数 | 内容 |
+| --- | --- |
+| `testCrc` | CRC-16/CCITT の既知ベクタ (`"123456789"` → `0x29B1`)、分割計算の一致 |
+| `testByteOrder` | LE/BE の読み書き、`ByteReader` が末尾を越えた読み出しを拒否すること |
+| `testHeaderRoundTrip` | 8 通りすべての形式でヘッダを符号化 → 復号して一致すること |
+| `testOdometryDecode` | 340 byte の復号、共分散の並び、長さ不足の拒否 |
+| `testPointCloudDecode` | 仕様書形式（`24×N`）と旧形式（点数 Uint32 付き）の両方、点数不一致の拒否 |
+| `testNavSatFixDecode` | 100 byte の復号、負の測位ステータス、GNSS 種別のビットフラグ |
+| `testGgaDecode` / `testRmcDecode` / `testZdaDecode` | NMEA 各センテンスの全フィールド、`ddmm.mmmm` → 10 進度変換、南緯・西経の符号 |
+| `testGnssNames` | 測位品質・測位モード・GNSS 種別ビットフラグの名前解決（未定義ビットが落ちないこと） |
+| `testImuDecode` / `testImuAxes` | 148 byte の復号、IMU → LiDAR の軸対応 (3.8.7) |
+| `testDiagnosticsDecode` | 43 byte の復号、IP アドレス整形、状態値の列挙への変換 |
+| `testStateStrings` | 表 3-12 / 3-13 の文字列解析（空白・大文字小文字の違いを吸収すること） |
+| `testParserSingleFrame` | 8 通りすべての形式でフレームを取り出せること |
+| `testParserByteAtATime` | 1 バイトずつ流し込んでもフレームが復元できること |
+| `testParserMultipleFramesAndDialectLatch` | 連続フレームの取り出しと、形式の自動判定・固定 |
+| `testParserResynchronises` | 先頭のゴミ（偽の `SP` を含む）を読み飛ばして復帰すること |
+| `testParserRejectsCorruptedPayload` | CRC 不一致を捨て、次の正常フレームは通すこと |
+| `testByteWriter` | `ByteWriter` の書き込みと `ByteReader` での読み戻し、固定長フィールドの切り詰め |
+| `testEncodeDecodeRoundTrip` | 全ペイロードの encode → decode で元の値に戻ること（符号化と復号のフィールド順の一致） |
+| `testParserFixedLayoutMode` | 自動判定を切ったとき、別形式のフレームを受け付けないこと |
+| `testClientOverLoopback` | ループバックソケット経由の `Client` 疎通（接続 → コマンド送信 → 受信 → 切断） |
+
+### テストを追加する
+
+`tests/test_rsf_library.cpp` に関数を書いて、`main()` の呼び出し一覧に足すだけです。
+`CHECK(式)` は真偽、`CHECK_NEAR(a, b, 許容誤差)` は浮動小数の比較に使います。
+ペイロードの組み立てには `appendF32` / `appendF64` / `appendU32` ヘルパがあります。
+
+```cpp
+void testZdaDecode() {
+  std::vector<std::uint8_t> payload;
+  const char* id = "$GPZDA";
+  payload.insert(payload.end(), id, id + 6);
+  appendU32(payload, 45296);  // utc seconds
+  payload.push_back(12);      // day
+  payload.push_back(3);       // month
+  payload.push_back(0xEA);    // year 2026, little-endian
+  payload.push_back(0x07);
+  payload.push_back(0);       // hour offset, always 0
+  payload.push_back(0);       // minute offset, always 0
+
+  // 仕様書の byte 数と一致しているかをまず確認しておくと、
+  // 構造体を触ったときのずれがここで止まります。
+  CHECK(payload.size() == rsf::payload_size::kZda);
+
+  rsf::ZdaSentence zda;
+  CHECK(rsf::decode::zda(payload.data(), payload.size(), zda));
+  CHECK(zda.year == 2026);
+  CHECK(zda.day == 12);
+
+  // 1 byte 足りない入力は、境界外を読まずに false を返すこと。
+  payload.pop_back();
+  CHECK(!rsf::decode::zda(payload.data(), payload.size(), zda));
+}
+
+int main() {
+  // ...
+  testZdaDecode();   // ここに追加する
+}
+```
+
+### 実機なしでフレームを作る
+
+テスト内の `makeFrame()` ヘルパは `rsf::encodeFrame()` でセンサ側と同じフレームを組み立てて
+います。書き方は「[実機なしで動かす](#実機なしで動かす)」を参照してください。
