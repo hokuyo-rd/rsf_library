@@ -27,11 +27,16 @@ endif()
 # ******************** Core library ********************
 
 add_library(rsf_library
+  src/cdr.cpp
   src/client.cpp
   src/decoder.cpp
   src/encoder.cpp
   src/frame_parser.cpp
+  src/mcap_writer.cpp
   src/protocol.cpp
+  src/recorder.cpp
+  src/recorder_config.cpp
+  src/ros2_bridge.cpp
   src/tcp_socket.cpp
   src/types.cpp)
 add_library(rsf::rsf_library ALIAS rsf_library)
@@ -70,7 +75,7 @@ if(RSF_BUILD_EXAMPLES)
   # rsf_driver streams from a sensor; rsf_mock_sensor stands in for one, so the
   # pair can be run against each other with no hardware present. rsf_soak is the
   # same stream watched for hours instead of looked at, for stability runs.
-  foreach(example rsf_driver rsf_mock_sensor rsf_soak)
+  foreach(example rsf_driver rsf_mock_sensor rsf_soak rsf_recorder)
     add_executable(${example} examples/${example}.cpp)
     target_link_libraries(${example} PRIVATE rsf_library)
     target_compile_features(${example} PRIVATE cxx_std_17)
@@ -88,6 +93,7 @@ if(RSF_BUILD_EXAMPLES)
   if(MSVC)
     # The CSV file is written with std::fopen, which MSVC deprecates.
     target_compile_definitions(rsf_soak PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_definitions(rsf_recorder PRIVATE _CRT_SECURE_NO_WARNINGS)
   endif()
 endif()
 
@@ -115,7 +121,8 @@ if(RSF_INSTALL)
   install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
   if(RSF_BUILD_EXAMPLES)
-    install(TARGETS rsf_driver rsf_mock_sensor rsf_soak RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS rsf_driver rsf_mock_sensor rsf_soak rsf_recorder
+      RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
 
   install(EXPORT rsf_libraryTargets

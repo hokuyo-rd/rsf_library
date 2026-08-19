@@ -1170,6 +1170,409 @@ void testClientOverLoopback() {
 
 }  // namespace
 
+// ******************** CDR ********************
+
+// The encapsulation header CDR_LE, which every ROS 2 payload starts with.
+bool hasCdrHeader(const std::vector<std::uint8_t>& buffer) {
+  return buffer.size() >= 4 && buffer[0] == 0x00 && buffer[1] == 0x01 && buffer[2] == 0x00 &&
+         buffer[3] == 0x00;
+}
+
+std::uint32_t readCdrU32(const std::vector<std::uint8_t>& buffer, std::size_t offset) {
+  return static_cast<std::uint32_t>(buffer[offset]) |
+         (static_cast<std::uint32_t>(buffer[offset + 1]) << 8) |
+         (static_cast<std::uint32_t>(buffer[offset + 2]) << 16) |
+         (static_cast<std::uint32_t>(buffer[offset + 3]) << 24);
+}
+
+double readCdrF64(const std::vector<std::uint8_t>& buffer, std::size_t offset) {
+  std::uint64_t bits = 0;
+  for (int i = 7; i >= 0; --i) {
+    bits = (bits << 8) | buffer[offset + static_cast<std::size_t>(i)];
+  }
+  double value = 0.0;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+void testCdrWriter() {
+  // std_msgs/String "ab": 4 byte encapsulation, a length that counts the NUL,
+  // the characters, then the NUL itself.
+  std::vector<std::uint8_t> buffer;
+  rsf::ros2::encodeString("ab", buffer);
+  CHECK(hasCdrHeader(buffer));
+  CHECK(buffer.size() == 4 + 4 + 3);
+  CHECK(readCdrU32(buffer, 4) == 3);
+  CHECK(buffer[8] == 'a');
+  CHECK(buffer[9] == 'b');
+  CHECK(buffer[10] == 0);
+
+  // Alignment is counted from the first byte after the encapsulation header:
+  // a uint8 followed by a uint32 leaves three bytes of padding.
+  std::vector<std::uint8_t> aligned;
+  {
+    rsf::CdrWriter writer(aligned);
+    writer.u8(0x11);
+    writer.u32(0x44332211);
+    writer.f64(1.0);
+  }
+  CHECK(aligned.size() == 4 + 1 + 3 + 4 + 8);
+  CHECK(aligned[4] == 0x11);
+  CHECK(aligned[5] == 0 && aligned[6] == 0 && aligned[7] == 0);
+  CHECK(readCdrU32(aligned, 8) == 0x44332211u);
+  CHECK_NEAR(readCdrF64(aligned, 12), 1.0, 0.0);
+}
+
+void testCdrNavSatFix() {
+  rsf::NavSatFix fix;
+  fix.stamp.sec = 1774483200;
+  fix.stamp.nsec = 500;
+  fix.latitude = 34.6937;
+  fix.longitude = 135.5023;
+  fix.altitude = 40.5;
+  fix.status = static_cast<std::int8_t>(rsf::FixStatus::kGbasFix);
+  fix.service = rsf::kServiceGps;
+  fix.position_covariance_type = 2;
+  fix.position_covariance[0] = 2.5;
+
+  std::vector<std::uint8_t> buffer;
+  rsf::ros2::encodeNavSatFix(fix, "g", buffer);
+
+  // Laid out by hand from sensor_msgs/NavSatFix, with frame_id "g":
+  //   time 8, string 4 + 2, int8 1, pad 1, uint16 2, pad 6,
+  //   3 x float64, 9 x float64, uint8 1.
+  CHECK(hasCdrHeader(buffer));
+  CHECK(buffer.size() == 4 + 121);
+  CHECK(readCdrU32(buffer, 4) == 1774483200u);   // sec
+  CHECK(readCdrU32(buffer, 8) == 500u);          // nanosec
+  CHECK(readCdrU32(buffer, 12) == 2u);           // frame_id length, NUL included
+  CHECK(buffer[16] == 'g' && buffer[17] == 0);
+  CHECK(static_cast<std::int8_t>(buffer[18]) == 2);  // status
+  CHECK(buffer[20] == 1 && buffer[21] == 0);         // service, little-endian uint16
+  CHECK_NEAR(readCdrF64(buffer, 4 + 24), 34.6937, 1e-12);
+  CHECK_NEAR(readCdrF64(buffer, 4 + 32), 135.5023, 1e-12);
+  CHECK_NEAR(readCdrF64(buffer, 4 + 40), 40.5, 1e-12);
+  CHECK_NEAR(readCdrF64(buffer, 4 + 48), 2.5, 1e-12);  // covariance[0]
+  CHECK(buffer[4 + 120] == 2);                          // position_covariance_type
+}
+
+void testCdrPointCloud() {
+  rsf::PointCloud cloud;
+  cloud.stamp.sec = 100;
+  cloud.stamp.nsec = 0;
+  cloud.points.resize(2);
+  cloud.points[0].x = 1.0f;
+  cloud.points[1].intensity = 7.0f;
+
+  std::vector<std::uint8_t> buffer;
+  rsf::ros2::encodePointCloud(cloud, "lidar", buffer);
+  CHECK(hasCdrHeader(buffer));
+
+  // height and width follow the header: 8 bytes of time, then a 5 character
+  // frame_id as 4 + 6 bytes, padded back to a multiple of four.
+  const std::size_t after_header = 4 + 8 + 4 + 6 + 2;
+  CHECK(readCdrU32(buffer, after_header) == 1);      // height
+  CHECK(readCdrU32(buffer, after_header + 4) == 2);  // width
+  CHECK(readCdrU32(buffer, after_header + 8) == 6);  // six PointFields
+
+  // The point data is the last variable length member; two points of 24 bytes
+  // each, with is_dense following them.
+  CHECK(buffer.size() > 48);
+  CHECK(buffer[buffer.size() - 1] == 1);  // is_dense
+}
+
+void testRos2Registry() {
+  for (unsigned i = rsf::kMinDataType; i <= rsf::kMaxDataType; ++i) {
+    const rsf::DataType type = static_cast<rsf::DataType>(i);
+    CHECK(std::strlen(rsf::ros2::typeName(type)) > 0);
+    CHECK(std::strlen(rsf::ros2::defaultTopic(type)) > 0);
+    CHECK(std::strlen(rsf::ros2::schemaText(type)) > 0);
+  }
+  CHECK(std::string(rsf::ros2::typeName(rsf::DataType::kImu)) == "sensor_msgs/msg/Imu");
+  CHECK(std::string(rsf::ros2::defaultTopic(rsf::DataType::kImu)) == "/rsf/imu");
+
+  // Every schema that refers to another message carries its definition too,
+  // which is what a reader without the message packages needs.
+  const std::string odometry = rsf::ros2::schemaText(rsf::DataType::kSwitchOdom);
+  CHECK(odometry.find("MSG: geometry_msgs/msg/PoseWithCovariance") != std::string::npos);
+  CHECK(odometry.find("MSG: builtin_interfaces/msg/Time") != std::string::npos);
+  CHECK(std::string(rsf::ros2::schemaText(rsf::DataType::kSwitchOdomState)) == "string data\n");
+}
+
+// ******************** MCAP ********************
+
+std::vector<std::uint8_t> readFile(const std::string& path) {
+  std::vector<std::uint8_t> contents;
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr) {
+    return contents;
+  }
+  std::uint8_t buffer[4096];
+  std::size_t read = 0;
+  while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    contents.insert(contents.end(), buffer, buffer + read);
+  }
+  std::fclose(file);
+  return contents;
+}
+
+std::uint64_t readLeU64(const std::vector<std::uint8_t>& buffer, std::size_t offset) {
+  std::uint64_t value = 0;
+  for (int i = 7; i >= 0; --i) {
+    value = (value << 8) | buffer[offset + static_cast<std::size_t>(i)];
+  }
+  return value;
+}
+
+void testMcapWriter() {
+  const std::string path = "rsf_test_output.mcap";
+  rsf::McapWriter writer;
+  std::string error;
+  CHECK(writer.open(path, rsf::kMcapProfileRos2, "rsf_library test", error));
+
+  const std::uint16_t schema =
+      writer.addSchema("std_msgs/msg/String", rsf::kMcapEncodingRos2Msg, "string data\n");
+  CHECK(schema == 1);
+  // The same definition registered twice stays one schema, which is what lets
+  // the four state topics share theirs.
+  CHECK(writer.addSchema("std_msgs/msg/String", rsf::kMcapEncodingRos2Msg, "string data\n") == 1);
+
+  const std::uint16_t channel = writer.addChannel("/rsf/test", schema, rsf::kMcapEncodingCdr);
+  CHECK(channel == 1);
+
+  const std::uint8_t payload[4] = {1, 2, 3, 4};
+  CHECK(writer.write(channel, 0, 1000, 1000, payload, sizeof(payload)));
+  CHECK(writer.write(channel, 1, 2000, 2000, payload, sizeof(payload)));
+  CHECK(!writer.write(99, 0, 3000, 3000, payload, sizeof(payload)));  // unknown channel
+  CHECK(writer.messageCount() == 2);
+  CHECK(writer.messageCountFor(channel) == 2);
+  CHECK(writer.startTime() == 1000);
+  CHECK(writer.endTime() == 2000);
+  CHECK(writer.close());
+
+  const std::vector<std::uint8_t> file = readFile(path);
+  CHECK(file.size() > 16);
+
+  // The file opens and closes with the MCAP magic.
+  const std::uint8_t magic[8] = {0x89, 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+  CHECK(std::memcmp(file.data(), magic, sizeof(magic)) == 0);
+  CHECK(std::memcmp(file.data() + file.size() - sizeof(magic), magic, sizeof(magic)) == 0);
+
+  // Walk the records and count what the reader would find.
+  int header_count = 0, schema_count = 0, channel_count = 0, message_count = 0;
+  int data_end_count = 0, statistics_count = 0, footer_count = 0, summary_offsets = 0;
+  std::size_t offset = sizeof(magic);
+  bool walked_to_the_end = false;
+  while (offset + 9 <= file.size() - sizeof(magic)) {
+    const std::uint8_t opcode = file[offset];
+    const std::uint64_t length = readLeU64(file, offset + 1);
+    const std::size_t body = offset + 9;
+    if (body + length > file.size()) {
+      break;
+    }
+    switch (opcode) {
+      case 0x01: ++header_count; break;
+      case 0x02: ++footer_count; break;
+      case 0x03: ++schema_count; break;
+      case 0x04: ++channel_count; break;
+      case 0x05: {
+        ++message_count;
+        // channel_id, sequence, log_time, publish_time, then the payload.
+        CHECK(length == 2 + 4 + 8 + 8 + sizeof(payload));
+        CHECK(file[body + 22] == 1 && file[body + 25] == 4);
+        break;
+      }
+      case 0x0B: ++statistics_count; break;
+      case 0x0E: ++summary_offsets; break;
+      case 0x0F: ++data_end_count; break;
+      default: break;
+    }
+    offset = body + static_cast<std::size_t>(length);
+    if (opcode == 0x02) {
+      walked_to_the_end = true;
+      break;
+    }
+  }
+  CHECK(walked_to_the_end);
+  CHECK(header_count == 1);
+  CHECK(message_count == 2);
+  CHECK(data_end_count == 1);
+  CHECK(statistics_count == 1);
+  CHECK(footer_count == 1);
+  CHECK(summary_offsets == 3);
+  // Schemas and channels appear once in the data section and once in the
+  // summary, which is what makes the summary usable on its own.
+  CHECK(schema_count == 2);
+  CHECK(channel_count == 2);
+
+  std::remove(path.c_str());
+}
+
+// ******************** Recorder configuration ********************
+
+void testRecorderConfigParsing() {
+  const std::string text =
+      "recorder:\n"
+      "  output_dir: \"./records\"   # trailing comment\n"
+      "  name: run_%Y\n"
+      "  formats: [mcap]\n"
+      "  ros_distro: humble\n"
+      "  duration: 5m\n"
+      "  max_size_mb: 10\n"
+      "\n"
+      "frames:\n"
+      "  lidar: my_lidar\n"
+      "\n"
+      "defaults:\n"
+      "  enabled: false\n"
+      "\n"
+      "data:\n"
+      "  - type: IMU\n"
+      "    max_rate: 50\n"
+      "    max_messages: 100\n"
+      "  - type: cloud\n"
+      "    topic: /my/cloud\n"
+      "    decimate: 2\n";
+
+  rsf::RecorderConfig config;
+  std::string error;
+  CHECK(rsf::parseRecorderConfig(text, config, error));
+  CHECK(error.empty());
+
+  CHECK(config.output_dir == "./records");
+  CHECK(config.name == "run_%Y");
+  CHECK(config.mcap && !config.text);
+  CHECK(config.distro == rsf::RosDistro::kHumble);
+  CHECK_NEAR(config.duration, 300.0, 1e-9);
+  CHECK(config.max_bytes == 10000000u);
+  CHECK(config.frames.lidar == "my_lidar");
+
+  // defaults switch everything off, and a listed type turns itself back on.
+  CHECK(!config.rule(rsf::DataType::kFix).enabled);
+  CHECK(config.rule(rsf::DataType::kImu).enabled);
+  CHECK_NEAR(config.rule(rsf::DataType::kImu).max_rate, 50.0, 1e-9);
+  CHECK(config.rule(rsf::DataType::kImu).max_messages == 100u);
+  CHECK(config.rule(rsf::DataType::kHokuyoCloud2).enabled);
+  CHECK(config.rule(rsf::DataType::kHokuyoCloud2).topic == "/my/cloud");
+  CHECK(config.rule(rsf::DataType::kHokuyoCloud2).decimate == 2u);
+
+  // A mistake is reported with the line it is on rather than ignored.
+  rsf::RecorderConfig rejected;
+  std::string reason;
+  CHECK(!rsf::parseRecorderConfig("recorder:\n  bogus: 1\n", rejected, reason));
+  CHECK(reason.find("line 2") != std::string::npos);
+  CHECK(!rsf::parseRecorderConfig("data:\n  - type: NOPE\n", rejected, reason));
+  CHECK(reason.find("NOPE") != std::string::npos);
+
+  // The shipped default configuration has to parse, or --write-config would
+  // hand out a broken file.
+  rsf::RecorderConfig defaults;
+  CHECK(rsf::parseRecorderConfig(rsf::defaultRecorderConfigText(), defaults, reason));
+
+  rsf::DataType type = rsf::DataType::kFix;
+  CHECK(rsf::parseDataType("switch_odom", type) && type == rsf::DataType::kSwitchOdom);
+  CHECK(rsf::parseDataType("DIAGNOSTICS_ARRAY", type) && type == rsf::DataType::kDiagnosticsArray);
+  CHECK(!rsf::parseDataType("nonsense", type));
+}
+
+// ******************** Recorder ********************
+
+void testRecorderRules() {
+  rsf::RecorderConfig config;
+  config.output_dir = "rsf_test_records";
+  config.name = "rules";
+  config.text = true;
+  config.mcap = true;
+  for (unsigned i = rsf::kMinDataType; i <= rsf::kMaxDataType; ++i) {
+    config.rules[i].enabled = false;
+  }
+  rsf::RecordRule& imu = config.rule(rsf::DataType::kImu);
+  imu.enabled = true;
+  imu.decimate = 10;
+  imu.max_messages = 5;
+
+  rsf::Recorder recorder(config);
+  std::string error;
+  CHECK(recorder.open(error));
+  CHECK(recorder.isOpen());
+
+  rsf::Imu sample;
+  sample.stamp.sec = 1774483200;
+  sample.linear_acceleration.z = 9.81f;
+  for (int i = 0; i < 200; ++i) {
+    sample.stamp.nsec = static_cast<std::uint32_t>(i * 1000000);
+    recorder.recordImu(sample);
+  }
+
+  // A disabled type is counted as seen but never written.
+  rsf::PointCloud cloud;
+  cloud.points.resize(1);
+  recorder.recordPointCloud(cloud);
+
+  const rsf::RecorderStats& stats = recorder.stats();
+  CHECK(stats.recorded[static_cast<unsigned>(rsf::DataType::kImu)] == 5);
+  CHECK(stats.seen[static_cast<unsigned>(rsf::DataType::kImu)] == 200);
+  CHECK(stats.recorded[static_cast<unsigned>(rsf::DataType::kHokuyoCloud2)] == 0);
+  CHECK(stats.seen[static_cast<unsigned>(rsf::DataType::kHokuyoCloud2)] == 1);
+  // With the only enabled type finished, so is the recording.
+  CHECK(recorder.finished());
+
+  const std::string mcap_path = recorder.mcapPath();
+  const std::string text_path = recorder.textPath();
+  recorder.close();
+
+  // The bag holds the five messages, and metadata.yaml describes them.
+  const std::vector<std::uint8_t> bag = readFile(mcap_path);
+  CHECK(bag.size() > 16);
+  const std::vector<std::uint8_t> log = readFile(text_path);
+  CHECK(!log.empty());
+  CHECK(std::string(log.begin(), log.end()).find("IMU") != std::string::npos);
+
+  const std::string metadata_path = recorder.directory() + "/metadata.yaml";
+  const std::vector<std::uint8_t> metadata = readFile(metadata_path);
+  const std::string metadata_text(metadata.begin(), metadata.end());
+  CHECK(metadata_text.find("storage_identifier: mcap") != std::string::npos);
+  CHECK(metadata_text.find("type: sensor_msgs/msg/Imu") != std::string::npos);
+  CHECK(metadata_text.find("name: /rsf/imu") != std::string::npos);
+  CHECK(metadata_text.find("message_count: 5") != std::string::npos);
+  CHECK(metadata_text.find("ros_distro: jazzy") != std::string::npos);
+
+  std::remove(mcap_path.c_str());
+  std::remove(text_path.c_str());
+  std::remove(metadata_path.c_str());
+}
+
+void testRecorderAttachChainsCallbacks() {
+  rsf::RecorderConfig config;
+  config.output_dir = "rsf_test_records";
+  config.name = "attach";
+  config.text = false;
+  config.mcap = true;
+
+  rsf::Recorder recorder(config);
+  std::string error;
+  CHECK(recorder.open(error));
+
+  int display_calls = 0;
+  rsf::ClientCallbacks callbacks;
+  callbacks.on_imu = [&display_calls](const rsf::Imu&) { ++display_calls; };
+  recorder.attach(callbacks);
+
+  rsf::Imu sample;
+  sample.stamp.sec = 1774483200;
+  callbacks.on_imu(sample);
+  callbacks.on_imu(sample);
+
+  // The callback that was already installed keeps running alongside the
+  // recorder, which is what rsf_driver relies on.
+  CHECK(display_calls == 2);
+  CHECK(recorder.stats().recorded[static_cast<unsigned>(rsf::DataType::kImu)] == 2);
+
+  const std::string mcap_path = recorder.mcapPath();
+  recorder.close();
+  std::remove(mcap_path.c_str());
+  std::remove((recorder.directory() + "/metadata.yaml").c_str());
+}
 int main() {
   testCrc();
   testByteOrder();
@@ -1195,6 +1598,15 @@ int main() {
   testParserFixedLayoutMode();
   testParserTextFrame();
   testClientOverLoopback();
+
+  testCdrWriter();
+  testCdrNavSatFix();
+  testCdrPointCloud();
+  testRos2Registry();
+  testMcapWriter();
+  testRecorderConfigParsing();
+  testRecorderRules();
+  testRecorderAttachChainsCallbacks();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -1,0 +1,48 @@
+# rsf_recorder / rsf_driver --record configuration.
+#
+# Durations accept seconds or a suffixed form: 30s, 5m, 1h. A value of 0
+# anywhere means "no limit".
+
+recorder:
+  output_dir: "../../records"     # where the run directory is created
+  name: "rsf_%Y%m%d_%H%M%S"  # strftime, so runs sort by start time
+  formats: [text, mcap]       # either or both
+  ros_distro: jazzy           # metadata.yaml flavour: humble or jazzy
+  duration: 0                 # stop the whole recording after this long
+  max_messages: 0             # ... or after this many messages
+  max_size_mb: 0              # ... or once the bag reaches this size
+  diagnostic_status_name: rsf_device
+
+# frame_id values written into the message headers. The defaults match
+# config/rsf_node2.yaml of the ROS 2 package.
+frames:
+  odom: rsf_odom
+  utm: rsf_utm/utm
+  lidar: rsf_hokuyo3d
+  imu: rsf_hokuyo3d_imu
+  gnss: rsf_gnss
+
+# Applied to every data type, before the entries below.
+defaults:
+  enabled: true
+  decimate: 1                 # keep one message in N
+  max_rate: 0                 # Hz ceiling, applied after decimate
+  max_messages: 0
+  duration: 0
+  start_delay: 0
+
+# Per type settings. A type listed here is recorded even when defaults
+# switch everything off, which is the way to record a few streams only.
+#
+# Types: FIX, GGA, RMC, ZDA, HOKUYO_CLOUD2, IMU, LIO_ODOM, SWITCH_FIX,
+#        UTM_ODOM, SWITCH_ODOM, SWITCH_ODOM_STATE, SWITCH_ODOM_TYPE,
+#        SWITCH_FIX_STATE, SWITCH_FIX_TYPE, DIAGNOSTICS_ARRAY
+data:
+  - type: HOKUYO_CLOUD2
+    topic: /rsf/hokuyo_cloud2
+  - type: IMU
+    max_rate: 50              # 1 kHz on the wire, 50 Hz in the bag
+  - type: SWITCH_ODOM
+    max_rate: 100
+  - type: FIX
+  - type: DIAGNOSTICS_ARRAY

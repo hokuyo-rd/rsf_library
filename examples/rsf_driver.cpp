@@ -11,6 +11,11 @@
 //   rsf_driver [--host 192.168.0.100] [--port 10940] [--refresh 200]
 //              [--scroll] [--decimate 100] [--no-rsf]
 //              [--duration SECONDS] [--layout auto|spec|legacy]
+//              [--record [CONFIG]] [--record-dir DIR]
+//
+// With --record the stream is also written out through rsf::Recorder, as a text
+// log and a ROS 2 bag, while the display keeps running. The same configuration
+// file works with the standalone rsf_recorder.
 //
 // The in-place display needs a terminal. When stdout is redirected to a file or
 // a pipe the driver falls back to one line per message, so that a captured log
@@ -25,9 +30,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "rsf/recorder.hpp"
 #include "rsf/rsf.hpp"
 
 #ifdef _WIN32
@@ -70,6 +77,11 @@ struct Options {
   bool start_rsf = true;
   double duration = 0.0;  // 0 runs until interrupted
   std::string layout = "auto";
+  // Record while displaying. `record_config` may stay empty, in which case the
+  // built-in defaults of rsf::RecorderConfig apply.
+  bool record = false;
+  std::string record_config;
+  std::string record_dir;
   bool help = false;
 };
 
@@ -262,6 +274,10 @@ std::vector<std::string> fixDetail(const rsf::NavSatFix& fix) {
 // the current state of the stream rather than a transcript of it.
 class Display {
  public:
+  // The recorder is optional and only read for its statistics, so that the
+  // display can show what is being written without owning it.
+  void setRecorder(const rsf::Recorder* recorder) { recorder_ = recorder; }
+
   Display(const Options& options, const rsf::Client& client)
       : options_(options),
         client_(client),
@@ -493,6 +509,15 @@ class Display {
                            "   reconnects %" PRIu64,
                            stats.crc_errors, stats.resyncs, stats.decode_errors,
                            stats.disconnects));
+    if (recorder_ != nullptr) {
+      const rsf::RecorderStats& recording = recorder_->stats();
+      lines.push_back(format("  record   %" PRIu64 " msgs   %6.2f MB bag   %6.2f MB text   %s%s",
+                             recording.total_recorded,
+                             static_cast<double>(recording.bytes_mcap) / 1e6,
+                             static_cast<double>(recording.bytes_text) / 1e6,
+                             recorder_->directory().c_str(),
+                             recording.finished ? "   (limits reached)" : ""));
+    }
     lines.push_back(std::string());
     lines.push_back(format("  %-17s %9s %10s  %s", "DATA TYPE", "RATE", "COUNT", "LATEST"));
 
@@ -597,6 +622,7 @@ class Display {
   bool has_fix_ = false;
   bool has_switch_fix_ = false;
 
+  const rsf::Recorder* recorder_ = nullptr;
   double throughput_ = 0.0;
   std::uint64_t bytes_at_sample_ = 0;
   int painted_lines_ = 0;
@@ -622,6 +648,10 @@ void printUsage(const char* program) {
       "  --no-rsf            stream sensor data only, without position estimation\n"
       "  --duration SECONDS  exit after this long (default: run until Ctrl-C)\n"
       "  --layout MODE       auto (default), spec, or legacy wire dialect\n"
+      "  --record [CONFIG]   also record the stream; CONFIG is a recorder\n"
+      "                      configuration file, and without one the defaults\n"
+      "                      record every data type (see config/recorder.yaml)\n"
+      "  --record-dir DIR    override the output directory of the recording\n"
       "  --help              show this message\n"
       "\n"
       "The in-place display needs a terminal; when stdout is redirected the driver\n"
@@ -660,6 +690,16 @@ bool parseArguments(int argc, char** argv, Options& options) {
       options.duration = std::atof(argv[++i]);
     } else if (argument == "--layout" && has_value) {
       options.layout = argv[++i];
+    } else if (argument == "--record") {
+      options.record = true;
+      // The configuration file is optional, so the next argument is only
+      // consumed when it is not another option.
+      if (has_value && argv[i + 1][0] != '-') {
+        options.record_config = argv[++i];
+      }
+    } else if (argument == "--record-dir" && has_value) {
+      options.record = true;
+      options.record_dir = argv[++i];
     } else {
       std::fprintf(stderr, "unrecognised argument: %s\n\n", argument.c_str());
       printUsage(argv[0]);
@@ -777,6 +817,33 @@ int main(int argc, char** argv) {
                    rsf::toString(diagnostics.gnssSource().kind));
   };
 
+  // The recorder wraps the callbacks above rather than replacing them, so the
+  // display keeps showing the stream while it is written out.
+  std::unique_ptr<rsf::Recorder> recorder;
+  if (options.record) {
+    rsf::RecorderConfig record_config;
+    if (!options.record_config.empty()) {
+      std::string error;
+      if (!rsf::loadRecorderConfig(options.record_config, record_config, error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+      }
+    }
+    if (!options.record_dir.empty()) {
+      record_config.output_dir = options.record_dir;
+    }
+
+    recorder.reset(new rsf::Recorder(record_config));
+    std::string error;
+    if (!recorder->open(error)) {
+      std::fprintf(stderr, "%s\n", error.c_str());
+      return 1;
+    }
+    recorder->attach(callbacks);
+    display.setRecorder(recorder.get());
+    display.note("RECORD", "writing to " + recorder->directory());
+  }
+
   client.setCallbacks(callbacks);
 
   if (display.scrollMode()) {
@@ -804,5 +871,15 @@ int main(int argc, char** argv) {
               " resyncs\n",
               stats.frames_received, static_cast<double>(stats.bytes_received) / 1e6,
               stats.crc_errors, stats.resyncs);
+
+  if (recorder) {
+    display.setRecorder(nullptr);
+    recorder->close();
+    const rsf::RecorderStats& recording = recorder->stats();
+    std::printf("recorded %" PRIu64 " of %" PRIu64 " messages to %s (%.2f MB bag, %.2f MB text)\n",
+                recording.total_recorded, recording.total_seen, recorder->directory().c_str(),
+                static_cast<double>(recording.bytes_mcap) / 1e6,
+                static_cast<double>(recording.bytes_text) / 1e6);
+  }
   return 0;
 }

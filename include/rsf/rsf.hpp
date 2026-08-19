@@ -10,12 +10,16 @@
 #pragma once
 
 #include "rsf/byte_order.hpp"
+#include "rsf/cdr.hpp"
 #include "rsf/client.hpp"
 #include "rsf/crc.hpp"
 #include "rsf/decoder.hpp"
 #include "rsf/encoder.hpp"
 #include "rsf/frame_parser.hpp"
+#include "rsf/mcap_writer.hpp"
 #include "rsf/protocol.hpp"
+#include "rsf/recorder.hpp"
+#include "rsf/ros2_bridge.hpp"
 #include "rsf/tcp_socket.hpp"
 #include "rsf/time.hpp"
 #include "rsf/types.hpp"

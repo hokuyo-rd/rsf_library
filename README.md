@@ -11,6 +11,7 @@ RSF-X001 自己位置推定センサ用の、ROS に依存しない C++17 ネイ
 | --- | --- |
 | `rsf_driver` | センサに繋いで、届いているデータを画面に表示し続ける。まずはこれ |
 | `rsf_mock_sensor` | 実機の代わりに合成データを流す疑似センサ |
+| `rsf_recorder` | 受信データをテキストログと ROS 2 バッグ (MCAP) に記録する |
 | `rsf_soak` | 長時間流し続けて、メモリやフレームレートが安定しているかを判定する |
 
 ## クイックスタート
@@ -51,6 +52,7 @@ cmake --build build --config Release
 | --- | --- |
 | データが届いているか確認したい | [rsf_driver で見る](#rsf_driver-で見る) |
 | 実機なしで開発・確認したい | [実機なしで動かす](#実機なしで動かす) |
+| データを記録して後で見返したい | [ログを記録する](#ログを記録するrecorder) |
 | 何時間も動かして安定性を確かめたい | [長時間稼働の検証](#長時間稼働の検証ソークテスト) |
 | 自分のコードから使いたい | [自分のコードから使う](#自分のコードから使う) |
 | 繋がらない・データが来ない | [困ったときは](#困ったときは) |
@@ -218,6 +220,164 @@ received START_RSF
 > **注意:** 高頻度ストリームは 20 Hz のティックごとにまとめ送りしています。Windows ではスリープの
 > 分解能の関係で、1000 Hz 指定でも実測 700〜800 Hz 程度になります。レートの厳密な再現が要る場合は
 > ティック間隔の制御を書き換えてください。
+
+## ログを記録する（recorder）
+
+受信したデータを **テキストログ** と **ROS 2 バッグ（MCAP 形式）** の両方で残せます。
+起動のしかたは 2 通りあり、どちらも同じ設定ファイルを使います。
+
+```powershell
+# 1) rsf_driver の表示はそのままに、記録を足す（設定ファイルは省略可）
+.\build\Release\rsf_driver.exe --host 192.168.0.100 --layout legacy --record
+.\build\Release\rsf_driver.exe --host 192.168.0.100 --layout legacy --record .\config\recorder.yaml
+
+# 2) 記録だけを単体で動かす
+.\build\Release\rsf_recorder.exe --host 192.168.0.100 --layout legacy --config .\config\recorder.yaml
+.\build\Release\rsf_recorder.exe --host 192.168.0.100 --duration 5m --output-dir D:\logs
+```
+
+設定ファイルを省略すると、全 15 データタイプをテキストと MCAP の両方に記録します。
+雛形は `--write-config` で書き出せます。
+
+```powershell
+.\build\Release\rsf_recorder.exe --write-config .\config\recorder.yaml
+```
+
+### 出力
+
+1 回の記録につき 1 つのディレクトリができます。
+
+```
+<output_dir>/<name>/
+  <name>_0.mcap     ROS 2 バッグ本体（CDR、トピックごとに 1 チャンネル）
+  metadata.yaml     rosbag2 のメタデータ（ros2 bag info / rosbag2_py 用）
+  <name>.log        テキストログ
+```
+
+テキストログは 1 メッセージ 1 行で、先頭が UNIX 時刻です。`grep` や `awk` でそのまま扱えます。
+
+```
+1787128591.811020800 HOKUYO_CLOUD2     points=28800 z=[-2.500 2.500]
+1787128591.811020800 IMU               w=(0.00102 0.01997 0.20000) a=(0.10000 0.00000 9.81000)
+1787128593.094103000 GGA               id=$GPGGA utc=123519.000 lat=3441.6235819N lon=13530.1437877E qual=4 sats=21 ...
+```
+
+### 設定ファイル
+
+書式は YAML の小さな部分集合です（`#` コメント、`key: value`、`[a, b]` の並び、
+`- ` で始まるリスト項目）。時間は `30s` / `5m` / `1h` と書け、`0` はすべて「制限なし」です。
+
+```yaml
+recorder:
+  output_dir: "./records"
+  name: "rsf_%Y%m%d_%H%M%S"   # strftime。実行ごとに時刻で名前が付く
+  formats: [text, mcap]        # 片方だけでもよい
+  ros_distro: jazzy            # metadata.yaml の書式: humble か jazzy
+  duration: 0                  # 記録全体の上限（時間）
+  max_messages: 0              # 〃（件数）
+  max_size_mb: 0               # 〃（容量）
+
+frames:                        # メッセージヘッダの frame_id
+  odom: rsf_odom
+  utm: rsf_utm/utm
+  lidar: rsf_hokuyo3d
+  imu: rsf_hokuyo3d_imu
+  gnss: rsf_gnss
+
+defaults:                      # 全データタイプに先に適用される
+  enabled: false               # false にすると「data に挙げたものだけ記録」になる
+
+data:
+  - type: HOKUYO_CLOUD2
+    duration: 10s              # このタイプを 10 秒ぶんだけ
+  - type: IMU
+    max_rate: 20               # 1 kHz で届くものを 20 Hz に間引く
+    max_messages: 100          # 100 個で打ち切り
+  - type: SWITCH_ODOM
+    decimate: 100              # 100 個に 1 個
+    start_delay: 1s            # 開始 1 秒後から
+```
+
+データタイプごとに指定できるキー:
+
+| キー | 意味 |
+| --- | --- |
+| `enabled` | このタイプを記録するか |
+| `topic` | トピック名。省略すると ROS 2 ノードと同じ名前になる |
+| `decimate` | N 個に 1 個だけ記録する |
+| `max_rate` | 記録レートの上限 [Hz]。`decimate` の後に効く |
+| `max_messages` | このタイプの記録件数の上限 |
+| `duration` | このタイプの記録時間。最初の 1 件目から数える |
+| `start_delay` | 記録開始からこの時間は無視する |
+
+タイプ名は `FIX` `GGA` `RMC` `ZDA` `HOKUYO_CLOUD2` `IMU` `LIO_ODOM` `SWITCH_FIX`
+`UTM_ODOM` `SWITCH_ODOM` `SWITCH_ODOM_STATE` `SWITCH_ODOM_TYPE` `SWITCH_FIX_STATE`
+`SWITCH_FIX_TYPE` `DIAGNOSTICS_ARRAY` です（小文字でも可。`cloud` や `diagnostics` の短縮形もあります）。
+
+コマンドラインは設定ファイルより優先されるので、1 つの設定を出力先や長さだけ変えて使い回せます
+（`--output-dir` `--name` `--duration` `--formats` `--distro`）。
+
+### ROS 2 での読み方
+
+記録されるトピック名・メッセージ型・frame_id は ROS 2 ノード `rsf_node2` と同じです。
+
+| データタイプ | トピック | メッセージ型 |
+| --- | --- | --- |
+| FIX / SWITCH_FIX | `/rsf/nav_sat_fix`, `/rsf/rsf_fix` | `sensor_msgs/msg/NavSatFix` |
+| GGA / RMC / ZDA | `/rsf/gpgga`, `/rsf/gprmc`, `/rsf/gpzda` | `nmea_msgs/msg/Gpgga` ほか |
+| HOKUYO_CLOUD2 | `/rsf/hokuyo_cloud2` | `sensor_msgs/msg/PointCloud2` |
+| IMU | `/rsf/imu` | `sensor_msgs/msg/Imu` |
+| LIO_ODOM / UTM_ODOM / SWITCH_ODOM | `/rsf/lio_imu_rate_odom`, `/rsf/utm_coord_odom`, `/rsf/rsf_odom` | `nav_msgs/msg/Odometry` |
+| SWITCH_*_STATE / _TYPE | `/rsf/rsf_odom_state` ほか | `std_msgs/msg/String` |
+| DIAGNOSTICS_ARRAY | `/rsf/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` |
+
+Humble で MCAP を読むには `ros-humble-rosbag2-storage-mcap` パッケージが必要です
+（Iron 以降は標準で入っています）。Humble と Jazzy では `metadata.yaml` の書式が違うので、`ros_distro`（または `--distro`）で
+合わせてください。MCAP ファイル自体はどちらでも同じです。
+
+```bash
+# Humble / Jazzy 共通
+ros2 bag info records/rsf_20260819_170000
+ros2 bag play records/rsf_20260819_170000
+```
+
+`rosbag2_py` からはそのまま開けます。
+
+```python
+import rosbag2_py
+from rclpy.serialization import deserialize_message
+from rosidl_runtime_py.utilities import get_message
+
+reader = rosbag2_py.SequentialReader()
+reader.open(rosbag2_py.StorageOptions(uri="records/rsf_20260819_170000", storage_id="mcap"),
+            rosbag2_py.ConverterOptions(input_serialization_format="cdr",
+                                        output_serialization_format="cdr"))
+types = {t.name: t.type for t in reader.get_all_topics_and_types()}
+
+while reader.has_next():
+    topic, payload, stamp = reader.read_next()
+    message = deserialize_message(payload, get_message(types[topic]))
+```
+
+記録したバッグの検証には [`tools/verify_bag.py`](tools/verify_bag.py) を使えます。
+ROS 2 が無い PC でも構造検証（`--no-ros`）だけは動きます。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+python3 tools/verify_bag.py records/rsf_20260819_170000
+```
+
+### 制限事項
+
+- MCAP は無圧縮・チャンクなしで書きます。外部ライブラリを増やさないための選択で、
+  記録中にプロセスが落ちてもそこまでのレコードは有効なまま残ります。容量を詰めたい場合は
+  `mcap compress` を後からかけてください。
+- ファイル分割はしません。`max_size_mb` は分割ではなく記録の打ち切りです。
+- `metadata.yaml` の QoS プロファイルは空、Jazzy の `type_description_hash` も空にしています。
+  再生も `rosbag2_py` からの読み出しも問題ありませんが、QoS まで再現したい場合は
+  記録後に書き足してください。
+- 点群は 20 Hz でも 1 秒あたり十数 MB になります。長時間記録するときは `decimate` や
+  `duration` で絞るか、空き容量を確認してから始めてください。
 
 ## 長時間稼働の検証（ソークテスト）
 
@@ -396,6 +556,8 @@ config.parser.auto_detect_layout = false;
 | 疑似センサが 1000 Hz 出ない（700〜800 Hz） | Windows のスリープ分解能によるもので、異常ではありません |
 | ビルドで `MSB6003` が出る | パスが深すぎます。`C:\work\` などに移すか、Ninja 構成を使ってください（[ビルドの詳細](#ビルドの詳細)） |
 | テストが失敗する | `ctest --test-dir build -C Release --output-on-failure` で失敗個所が出ます |
+| `ros2 bag info` がバッグを開けない | `ros_distro` が実際の distro と合っているか確認してください（`metadata.yaml` の書式が Humble と Jazzy で違います）。`.mcap` を直接開く手もあります |
+| 記録の容量が大きすぎる | 点群が大半です。設定ファイルの `decimate` / `max_rate` / `duration` で絞ってください |
 | 通信が時々切れる | 自動再接続が既定で有効です。`rsf_driver` の `errors` 行の `reconnects` で回数を確認できます。頻発する場合は配線と電源を疑ってください |
 
 ---
