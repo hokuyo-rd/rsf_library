@@ -50,6 +50,13 @@ struct ParserOptions {
   // corrupt length field can cost. A 20 Hz cloud of 100k points needs ~2.4 MB.
   std::size_t max_payload_size = 16 * 1024 * 1024;
 
+  // The same bound for ACK, WARN and CMD, which carry at most a short text.
+  // Without it, a false 'SP' pair inside a point cloud payload can decode as an
+  // ACK claiming megabytes: the frame then reads as merely incomplete, so the
+  // parser emits nothing at all until that many bytes have arrived. Data frames
+  // are already constrained by isPlausiblePayloadSize().
+  std::size_t max_non_data_payload_size = 64 * 1024;
+
   // Verify the CRC trailer of every frame. Ignored (forced on) while the layout
   // is still being detected, because the CRC is what disambiguates it.
   bool verify_crc = true;

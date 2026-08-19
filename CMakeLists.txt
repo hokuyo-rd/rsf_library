@@ -14,6 +14,16 @@ option(RSF_BUILD_EXAMPLES "Build the rsf_driver sample application" ON)
 option(RSF_BUILD_TESTS "Build the unit tests" ON)
 option(RSF_INSTALL "Generate install rules" ON)
 
+# Only for a standalone configure; when the ament package pulls this in with
+# add_subdirectory the parent has already chosen. Without a build type CMake
+# emits no -O flag, and the CRC over every received byte then costs several
+# times what it should.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+  endif()
+endif()
+
 # ******************** Core library ********************
 
 add_library(rsf_library

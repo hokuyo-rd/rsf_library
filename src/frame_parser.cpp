@@ -112,6 +112,8 @@ FrameParser::TryResult FrameParser::tryLayout(const FrameLayout& layout, std::si
         !isPlausiblePayloadSize(header.dataType(), payload_size)) {
       return TryResult::kRejected;
     }
+  } else if (payload_size > options_.max_non_data_payload_size) {
+    return TryResult::kRejected;
   }
 
   frame_size = kHeaderSize + payload_size + kCrcSize;
