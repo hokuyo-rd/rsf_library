@@ -3,25 +3,58 @@
 RSF-X001 自己位置推定センサ用の、ROS に依存しない C++17 ネイティブクライアントライブラリです。
 プロトコルは「RSF-X001 通信仕様書」(C-42-04636) に基づいています。
 
-`rsf_library` はコアライブラリ、`rsf_driver` は受信データを流し続けるサンプルアプリケーションです。
+センサに繋いでデータを見たいだけなら、付属の `rsf_driver` をビルドして実行するだけで済みます。
+自分のアプリケーションに組み込む場合は `rsf::Client` にコールバックを登録します。
+実機が手元になくても、疑似センサ `rsf_mock_sensor` で一通り動かせます。
 
-## 構成
+| 実行ファイル | 何をするもの |
+| --- | --- |
+| `rsf_driver` | センサに繋いで、届いているデータを画面に表示し続ける。まずはこれ |
+| `rsf_mock_sensor` | 実機の代わりに合成データを流す疑似センサ |
+| `rsf_soak` | 長時間流し続けて、メモリやフレームレートが安定しているかを判定する |
 
-依存の向きは一方向で、下の層は上の層を知りません。ROS も標準出力も、コアライブラリには一切入りません。
+## クイックスタート
 
-| レイヤ | ファイル | 役割 |
-| --- | --- | --- |
-| 基礎 | `byte_order.hpp`, `crc.hpp`, `time.hpp` | エンディアン非依存の読み書き、CRC-16/CCITT、UNIX 時刻 |
-| プロトコル定義 | `protocol.hpp` | 定数・列挙・ヘッダの符号化/復号・コマンド生成 |
-| データ型 | `types.hpp` | 復号後のプレーンなデータ構造 |
-| ペイロード復号 | `decoder.hpp` | バイト列 → `types.hpp` の構造体 |
-| ペイロード生成 | `encoder.hpp` | `types.hpp` の構造体 → バイト列（復号の逆。実機が無いときに使う） |
-| フレーミング | `frame_parser.hpp` | バイトストリーム → フレーム（再同期・CRC 検証つき） |
-| 通信 | `tcp_socket.hpp` | POSIX / Winsock 両対応の TCP クライアント |
-| 統合 | `client.hpp` | 接続管理・コマンド送信・コールバック配信 |
+**1. ビルドする**（Windows 11 + Visual Studio 2022。Linux / macOS は[ビルド](#ビルド)へ）
 
-`FrameParser` はソケットから切り離してあるので、TCP 以外（記録ファイルの再生、WebSocket 中継など）でも
-そのまま使えます。
+```powershell
+mkdir build
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+**2a. 実機がある場合** — センサの IP を指定して起動します。停止は Ctrl-C です。
+
+```powershell
+.\build\Release\rsf_driver.exe --host 192.168.0.100 --layout legacy
+```
+
+`--layout legacy` はフレーム形式の指定です。省略しても自動判定しますが、実機は legacy 形式と
+判っているので、指定しておくほうが確実です（[実機ファームウェアの形式](#実機ファームウェアの形式重要)）。
+
+**2b. 実機がない場合** — 端末を 2 つ開き、疑似センサとクライアントを繋ぎます。
+
+```powershell
+# 端末 1: 疑似センサ
+.\build\Release\rsf_mock_sensor.exe --port 10941
+
+# 端末 2: クライアント
+.\build\Release\rsf_driver.exe --host 127.0.0.1 --port 10941
+```
+
+データタイプごとの受信レートと最新値が並べば成功です。何も出ない・繋がらないときは
+[困ったときは](#困ったときは)を見てください。
+
+## 目的別ガイド
+
+| やりたいこと | 見るところ |
+| --- | --- |
+| データが届いているか確認したい | [rsf_driver で見る](#rsf_driver-で見る) |
+| 実機なしで開発・確認したい | [実機なしで動かす](#実機なしで動かす) |
+| 何時間も動かして安定性を確かめたい | [長時間稼働の検証](#長時間稼働の検証ソークテスト) |
+| 自分のコードから使いたい | [自分のコードから使う](#自分のコードから使う) |
+| 繋がらない・データが来ない | [困ったときは](#困ったときは) |
+| ライブラリの中身を触りたい | [詳細リファレンス](#詳細リファレンス) |
 
 ## ビルド
 
@@ -40,8 +73,8 @@ cmake --build build --config Release
 
 | 実行ディレクトリ | 成果物の場所 | 生成される .sln |
 | --- | --- | --- |
-| `hokuyo_rsf`（リポジトリのルート） | `build\rsf_library\Release\` | `build\rsf_node2.sln` |
-| `hokuyo_rsf\rsf_library` | `build\Release\` | `build\rsf_library.sln` |
+| `rsf_node2`（リポジトリのルート） | `build\rsf_library\Release\` | `build\rsf_node2.sln` |
+| `rsf_node2\rsf_library` | `build\Release\` | `build\rsf_library.sln` |
 
 テストと実行:
 
@@ -54,27 +87,10 @@ ctest --test-dir build -C Release
 Debug ビルドは `--config Debug` に変えるだけです（再構成は不要）。
 生成された `.sln` をそのまま Visual Studio で開いてビルド・デバッグすることもできます。
 
-#### Visual Studio でフォルダとして開く場合
-
-`CMakePresets.json` も用意してあるので、**「ローカル フォルダーを開く」** で `rsf_library` を開けば
-構成の選択（`Visual Studio 2022 (x64)` / `Ninja Release (x64)`）とビルドが IDE から行えます。
-スタートアップ項目に `rsf_driver.exe` を選べば F5 で実行できます。
-
-Ninja 構成は上記コマンドより構成が大幅に速い（約 170 秒 → 約 35 秒）ので、コマンドラインで
-繰り返しビルドする場合は **開発者用コマンド プロンプト for VS 2022** から次を使ってください。
-
-```powershell
-cmake --preset ninja-release
-cmake --build --preset ninja-release
-```
-
-> **注意:** MSBuild は長いパスで `MSB6003` エラーを出すことがあります。リポジトリを
-> `C:\Users\...\Downloads\...` のような深い階層に置いている場合は、`C:\work\` などに移すか
-> Ninja を使ってください。
-
 ### 単体（ROS 不要、Linux / macOS）
 
 ```bash
+mkdir build
 cmake -S rsf_library -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ./build/rsf_library_tests      # ユニットテスト
@@ -90,16 +106,7 @@ colcon build --symlink-install --packages-select rsf_node2
 ros2 run rsf_node2 rsf_driver --host 192.168.0.100
 ```
 
-## サンプル
-
-| 実行ファイル | 役割 |
-| --- | --- |
-| `rsf_driver` | センサに接続してデータを受信し、状況を表示し続けるクライアント |
-| `rsf_mock_sensor` | センサの代わりに合成データを流す疑似センサ。[実機なしで動かす](#実機なしで動かす)を参照 |
-
-2 つを組み合わせれば、実機が無くても一連の動作を確認できます。
-
-## rsf_driver
+## rsf_driver で見る
 
 接続 → `START_STREAMING` → `START_RSF` を実行し、受信状況を**その場で更新される表示**で見せます。
 IMU やオドメトリは 1000 Hz で届くので、流しっぱなしにすると読めません。データタイプごとに
@@ -151,33 +158,6 @@ rsf_driver [--host 192.168.0.100] [--port 10940] [--refresh 200] [--scroll]
 | `--inplace` | リダイレクト先でも上書き表示を強制する |
 | `--decimate N` | `--scroll` 時のみ有効。1000 Hz のデータを N 個に 1 個だけ表示（既定 100） |
 
-### NMEA 電文の詳細表示
-
-GGA / RMC / ZDA / FIX は、**そのデータタイプの行の位置にそのまま展開されます**（既定で有効）。
-1 行の要約では入りきらない項目 — 測位時刻、方位記号、単位文字、ジオイド高、補正情報経過時間、
-基準局 ID、磁気偏差とその方向、ナビゲーションステータス、共分散行列、タイムゾーン — を
-すべて出します。行の先頭は該当タイプの `LATEST` 列に入り、残りは直下に続きます。
-
-`--scroll` 併用時も同じ形で、電文が届いた位置にそのまま複数行で出力されます。
-
-```
-[    0.010] GGA                id="$GPGGA" quality=4 rtk-fixed sats=21 hdop=0.80 diff-age=3 s station="0123"
-             utc=123519.000 (hhmmss 12:35:19.000)
-             lat=  3540.8741700 N =   35.6812362 deg   lon= 13946.0274900 E =   139.7671248 deg
-             alt=40.500 M (MSL)   undulation=36.700 M (geoid separation)
-```
-
-生値と解釈値を併記しています。GGA の緯度経度は `ddmm.mmmm` 形式なので 10 進度への変換値を、
-RMC の `date` は `ddmmyy` なので暦日を、コード値には名前（`quality=4 rtk-fixed`、
-`mode=R rtk-fixed`、`service=GPS|GLONASS`）を並べて表示します。
-
-要約 1 行に戻したい場合は `--compact` を付けてください。
-
-> **UTC 時刻の解釈について:** 仕様書 3.8.4 / 3.8.5 は GGA・RMC の `utc second` を「s」としか
-> 書いておらず、NMEA の `hhmmss.ss` 形式なのか秒数なのかが確定できません。そのため**生値を
-> 必ず表示**したうえで、86400 以上なら `hhmmss`、未満なら 1 日の経過秒として解釈した値を
-> 併記しています。実機の値を見て、どちらが正しいかを確認してください。
-
 **出力をファイルやパイプにリダイレクトした場合は、自動的に `--scroll` に切り替わります。**
 上書き表示はエスケープシーケンスを使うため、そのままログに落とすと読めなくなるためです。
 （`--inplace` を付ければ強制できます。）
@@ -185,37 +165,10 @@ RMC の `date` は `ddmmyy` なので暦日を、コード値には名前（`qua
 表示行は端末幅に合わせて切り詰められるので、折り返しで表示が崩れることはありません。
 幅 120 桁あれば全項目が収まります。
 
-## 使い方
-
-```cpp
-#include "rsf/rsf.hpp"
-
-rsf::ClientConfig config;
-config.host = "192.168.0.100";
-
-rsf::ClientCallbacks callbacks;
-callbacks.on_odometry = [](const rsf::Odometry& odom) {
-  // odom.source が kSwitchOdom / kUtmOdom / kLioOdom のどれかを示す
-};
-callbacks.on_point_cloud = [](const rsf::PointCloud& cloud) {
-  // cloud.points は POINTXYZIT の配列
-};
-
-rsf::Client client(config, callbacks);
-client.connect();
-while (running) {
-  client.spinOnce(std::chrono::milliseconds(100));   // コールバックはこのスレッドで呼ばれる
-}
-client.disconnect();
-```
-
-`client.start()` を使えば内部スレッドで同じループを回します。アプリ側にループがある場合
-（ROS ノード、Web サーバのイベントループなど）は `spinOnce()` を直接呼ぶ形が扱いやすいです。
-
 ## 実機なしで動かす
 
 センサが手元に無くても、クライアント側の開発とテストは一通り行えます。付属の疑似センサ
-`rsf_mock_sensor` を使う方法と、フレームを自分で組み立てる方法の 2 つがあります。
+`rsf_mock_sensor` を使う方法と、[フレームを自分で組み立てる方法](#フレームを自分で作る)の 2 つがあります。
 
 ### 疑似センサ rsf_mock_sensor を使う
 
@@ -223,11 +176,11 @@ client.disconnect();
 **全 15 データタイプ**の合成データを流します。
 
 ```powershell
-# 端末 1: 疑似センサを起動
-.\build\Release\rsf_mock_sensor.exe --port 10940
+# 端末 1: 疑似センサを起動（ポートは空いていれば何番でもかまいません）
+.\build\Release\rsf_mock_sensor.exe --port 10941
 
 # 端末 2: クライアントを繋ぐ
-.\build\Release\rsf_driver.exe --host 127.0.0.1 --port 10940
+.\build\Release\rsf_driver.exe --host 127.0.0.1 --port 10941
 ```
 
 ```bash
@@ -266,7 +219,257 @@ received START_RSF
 > 分解能の関係で、1000 Hz 指定でも実測 700〜800 Hz 程度になります。レートの厳密な再現が要る場合は
 > ティック間隔の制御を書き換えてください。
 
-### フレームを自分で作る
+## 長時間稼働の検証（ソークテスト）
+
+数時間から数日にわたって動かしたときにだけ現れる不具合 — 少しずつ増えるメモリ、
+再接続のたびに返ってこないハンドル、じわじわ上がる CPU、ソケットは繋がったままなのに
+止まってしまうストリーム — を機械的に判定するための仕組みです。
+
+| ファイル | 役割 |
+| --- | --- |
+| [`examples/rsf_soak.cpp`](examples/rsf_soak.cpp) | `rsf_driver` と同じようにストリームを受け続けながら、自プロセスの資源とクライアント統計を一定間隔で記録し、最後に合否を出す |
+| [`tools/soak_test.ps1`](tools/soak_test.ps1) | 疑似センサの起動・定期再起動・結果の保存までまとめて面倒を見る実行スクリプト（Windows） |
+
+`rsf_soak` は全ペイロードを復号します。ソケットだけでなくデコーダと点群バッファも
+長時間の検証対象に入ります。
+
+### 実行
+
+```powershell
+# 疑似センサ相手に 8 時間（実機なしで、まず土台を確認する）
+.\tools\soak_test.ps1 -Duration 8h -Mock -Port 10941
+
+# 実機相手に 24 時間
+.\tools\soak_test.ps1 -Duration 24h -SensorHost 192.168.0.100
+
+# 12 時間、10 分ごとに疑似センサを落として再接続を繰り返させる
+.\tools\soak_test.ps1 -Duration 12h -Mock -Port 10941 -RestartSensorEvery 600
+
+# 送信を 2 倍速にし、5000 フレームに 1 回 CRC を壊して、劣化を早く見る
+.\tools\soak_test.ps1 -Duration 4h -Mock -Port 10941 -MockRate 2.0 -DropCrc 5000
+```
+
+`rsf_soak` は単体でも動きます（Linux / ROS 2 環境でも同じように使えます）。
+
+```bash
+./build/rsf_soak --host 192.168.0.100 --duration 24h --interval 60 --csv soak.csv
+```
+
+主なオプション:
+
+| オプション | 意味 |
+| --- | --- |
+| `--duration SPEC` | 実行時間。`3600` / `90s` / `30m` / `8h` / `2d` |
+| `--interval SEC` | 記録間隔（既定 60 秒） |
+| `--csv PATH` | 1 サンプル 1 行の CSV を書き出す |
+| `--stall-timeout SEC` | 接続中にこの秒数データが来なければストール（既定 5 秒） |
+| `--max-growth MB` | 1 時間あたりに許容するメモリ増加（既定 1.0 MB/h） |
+| `--max-handle-growth N` | 1 時間あたりに許容するハンドル増加（既定 1.0/h） |
+
+終了コードは全項目合格で 0、いずれか不合格で 1 なので、そのまま夜間ジョブや CI に載せられます。
+
+### 判定している内容
+
+| 項目 | 見ているもの | 不合格の条件 |
+| --- | --- | --- |
+| memory | private bytes（Linux は `VmData`）の最小二乗傾き | 傾きが上限超 **かつ** 実増加が 2 MB 超 |
+| handles | ハンドル数（Linux は fd 数）の傾き | 傾きが上限超 **かつ** 実増加が 8 個超 |
+| threads | スレッド数 | 実行中に 1 本でも増えた |
+| data flow | 接続中にデータが途切れた時間 | ストールが 1 回でもあった |
+| decoding | `decode_errors` | 1 件でもあった |
+| framing | CRC 不一致・再同期回数 | 参考表示のみ（不合格にはしない） |
+| connection | 再接続回数 | 参考表示のみ（意図的に落とす検証があるため） |
+| throughput | サンプルごとのフレームレート | 最低値が中央値の半分未満 |
+
+メモリとハンドルの傾きは、30 分に満たない実行では
+`run too short to judge` と表示され、判定には使われません。数分の実行では
+ハンドル 1 個の差が「+30/h」に外挿されてしまい、意味のある数字にならないためです。
+本番の判定は最低でも 1 時間、できれば 8 時間以上で行ってください。
+
+### 結果の見方
+
+1 回の実行ごとに `results\soak_<日時>\` が作られます。
+
+| ファイル | 内容 |
+| --- | --- |
+| `soak.csv` | サンプル 1 行 = 1 レコード。Excel や matplotlib でそのまま図にできる |
+| `soak.log` | 途中経過と最終レポート。実行中は `Get-Content -Wait` で追える |
+| `summary.txt` | 最終レポートだけを抜き出したもの |
+| `mock.log` | 疑似センサの出力（`mock.001.log` … は再起動で退避したもの） |
+
+`soak.csv` の主な列は `elapsed_s`, `rss_mb`, `private_mb`, `handles`, `threads`,
+`cpu_pct`, `frame_rate_hz`, `throughput_mb_s`, `crc_errors`, `resyncs`,
+`disconnects`, `stalls` です。`private_mb` を時間に対して描いたときに
+右肩上がりの直線になっていなければ、メモリは安定しています。
+
+### 注意点
+
+- **ポートの取り合い。** Windows は `SO_REUSEADDR` を認めるため、別のプロセス
+  （WSL の `wslrelay.exe` など）が同じポートで待ち受けていても疑似センサの `bind()` は
+  成功してしまい、接続だけがそちらに吸い込まれます。スクリプトは起動前後に
+  待ち受けプロセスを確認して、その場合はエラーで止まります。`-Port 10941` のように
+  別番号を指定してください。
+- **疑似センサは実機の代わりにはなりません。** 疑似センサ相手の合格は
+  「クライアント側に長時間の劣化がない」ことしか示しません。実機のファームウェア、
+  ネットワーク機器、電源まで含めた検証は、実機に対して同じスクリプトを流してください。
+- **時計。** 判定はすべて `steady_clock` を基準にしているので、実行中に
+  システム時刻が補正されても結果は歪みません。
+
+## 自分のコードから使う
+
+```cpp
+#include "rsf/rsf.hpp"
+
+rsf::ClientConfig config;
+config.host = "192.168.0.100";
+
+rsf::ClientCallbacks callbacks;
+callbacks.on_odometry = [](const rsf::Odometry& odom) {
+  // odom.source が kSwitchOdom / kUtmOdom / kLioOdom のどれかを示す
+};
+callbacks.on_point_cloud = [](const rsf::PointCloud& cloud) {
+  // cloud.points は POINTXYZIT の配列
+};
+
+rsf::Client client(config, callbacks);
+client.connect();
+while (running) {
+  client.spinOnce(std::chrono::milliseconds(100));   // コールバックはこのスレッドで呼ばれる
+}
+client.disconnect();
+```
+
+`client.start()` を使えば内部スレッドで同じループを回します。アプリ側にループがある場合
+（ROS ノード、Web サーバのイベントループなど）は `spinOnce()` を直接呼ぶ形が扱いやすいです。
+
+## 実機ファームウェアの形式（重要）
+
+仕様書 C-42-04636 と、既存の `hokuyo_spel_master` ドライバ（実機で動作していた実装）とで、
+記述が食い違う箇所が 3 つあります。両方を受け付けたうえで、実際に届いたフレームから
+判定する作りにしています。
+
+**実測（2026-08-19、192.168.0.100 の実機）では legacy 形式**
+（ヘッダ = ビッグエンディアン、`length` は CRC を含む）でした。仕様書どおりの形式では
+センサは一切応答しません。ファームウェアが確定している現場では
+`--layout legacy` を明示するのが確実です。
+
+| 箇所 | 仕様書 | 既存ドライバ | 本ライブラリの扱い |
+| --- | --- | --- | --- |
+| ヘッダ数値のバイトオーダー | リトルエンディアン (3.1) | ネットワークバイトオーダー | CRC が一致する方を自動判定 |
+| メッセージ長 `length` | CRC 部を含まない (3.1) | CRC 部を含む | 同上 |
+| 点群ペイロード | `24 byte × N` のみ (3.8.2) | 先頭に点数 (Uint32) が付く | 長さから一意に判別（`4 + 24N` は 24 の倍数にならないため衝突しない） |
+
+`FrameParser` は 8 通りの組み合わせを CRC で検証し、3 フレーム連続で一致した形式を採用して以後は
+その形式のみで解釈します（`ParserOptions::layout_confirmations`）。
+
+受信だけでは判定できないケースが 1 つあります。起動直後、こちらが送る `START_STREAMING` の形式が
+実機と違うとセンサが応答せず、ストリームが始まらないため判定材料がありません。この場合
+`Client` は `layout_probe_interval`（既定 750 ms）ごとに、**接続を張り直してから**
+次の形式で起動コマンドを送ります。
+
+接続を張り直すのが要点です。形式の違うコマンドを受け取ったセンサは `length` を逆の
+バイトオーダーで読むため、ありもしない長さのペイロードを待ち続ける状態に入り、
+以後そこへ送ったコマンドはすべてそのペイロードとして飲み込まれます。同じ接続のまま
+形式を変えて再送しても復帰しません（実機で確認済み。仕様書形式のコマンドを 1 通送った
+だけで、その後 legacy 形式を送ってもセンサは沈黙したままでした）。
+
+**実機で形式が確定したら、production では自動判定を切って固定することを推奨します。**
+そのほうが、通信異常を別形式として解釈してしまう余地がなくなり、異常が異常として現れます。
+
+```cpp
+config.parser.layout = rsf::specificationLayout();  // または rsf::legacyLayout()
+config.parser.auto_detect_layout = false;
+```
+
+`rsf_driver --layout spec` / `--layout legacy` で、どちらが実機の形式かを確認できます。
+実測の手順と結果は[長時間稼働の検証](#長時間稼働の検証ソークテスト)のログにも残ります。
+
+## 困ったときは
+
+| 症状 | 原因と対処 |
+| --- | --- |
+| 接続はできるのにデータが 1 件も来ない | フレーム形式の不一致です。`--layout legacy` を付けてください。実機は legacy 形式です（[詳細](#実機ファームウェアの形式重要)） |
+| 疑似センサに繋いだのにデータが来ない | 同じポートを別のプロセス（WSL の `wslrelay.exe` など）が待ち受けています。Windows では二重 bind が成功してしまい、接続がそちらへ吸われます。`--port 10941` のように番号を変えてください |
+| `bind() to port ... failed` | そのポートが使用中です。上と同じく別番号にしてください |
+| 画面が崩れる／変な文字が出る | 出力をファイルやパイプに送ると自動で 1 行表示に切り替わります。端末で上書き表示を強制するときだけ `--inplace` を使ってください |
+| 数値が読めないほど流れる | 1000 Hz のストリームが混ざっています。既定の上書き表示のまま使うか、`--scroll --decimate 500` で間引いてください |
+| 疑似センサが 1000 Hz 出ない（700〜800 Hz） | Windows のスリープ分解能によるもので、異常ではありません |
+| ビルドで `MSB6003` が出る | パスが深すぎます。`C:\work\` などに移すか、Ninja 構成を使ってください（[ビルドの詳細](#ビルドの詳細)） |
+| テストが失敗する | `ctest --test-dir build -C Release --output-on-failure` で失敗個所が出ます |
+| 通信が時々切れる | 自動再接続が既定で有効です。`rsf_driver` の `errors` 行の `reconnects` で回数を確認できます。頻発する場合は配線と電源を疑ってください |
+
+---
+
+# 詳細リファレンス
+
+ここから先は、ライブラリの中身に手を入れる場合の情報です。使うだけなら読む必要はありません。
+
+## 構成
+
+依存の向きは一方向で、下の層は上の層を知りません。ROS も標準出力も、コアライブラリには一切入りません。
+
+| レイヤ | ファイル | 役割 |
+| --- | --- | --- |
+| 基礎 | `byte_order.hpp`, `crc.hpp`, `time.hpp` | エンディアン非依存の読み書き、CRC-16/CCITT、UNIX 時刻 |
+| プロトコル定義 | `protocol.hpp` | 定数・列挙・ヘッダの符号化/復号・コマンド生成 |
+| データ型 | `types.hpp` | 復号後のプレーンなデータ構造 |
+| ペイロード復号 | `decoder.hpp` | バイト列 → `types.hpp` の構造体 |
+| ペイロード生成 | `encoder.hpp` | `types.hpp` の構造体 → バイト列（復号の逆。実機が無いときに使う） |
+| フレーミング | `frame_parser.hpp` | バイトストリーム → フレーム（再同期・CRC 検証つき） |
+| 通信 | `tcp_socket.hpp` | POSIX / Winsock 両対応の TCP クライアント |
+| 統合 | `client.hpp` | 接続管理・コマンド送信・コールバック配信 |
+
+`FrameParser` はソケットから切り離してあるので、TCP 以外（記録ファイルの再生、WebSocket 中継など）でも
+そのまま使えます。
+
+## ビルドの詳細
+
+### Visual Studio でフォルダとして開く場合
+
+`CMakePresets.json` も用意してあるので、**「ローカル フォルダーを開く」** で `rsf_library` を開けば
+構成の選択（`Visual Studio 2022 (x64)` / `Ninja Release (x64)`）とビルドが IDE から行えます。
+スタートアップ項目に `rsf_driver.exe` を選べば F5 で実行できます。
+
+Ninja 構成は上記コマンドより構成が大幅に速い（約 170 秒 → 約 35 秒）ので、コマンドラインで
+繰り返しビルドする場合は **開発者用コマンド プロンプト for VS 2022** から次を使ってください。
+
+```powershell
+cmake --preset ninja-release
+cmake --build --preset ninja-release
+```
+
+> **注意:** MSBuild は長いパスで `MSB6003` エラーを出すことがあります。リポジトリを
+> `C:\Users\...\Downloads\...` のような深い階層に置いている場合は、`C:\work\` などに移すか
+> Ninja を使ってください。
+
+## NMEA 電文の詳細表示
+
+GGA / RMC / ZDA / FIX は、**そのデータタイプの行の位置にそのまま展開されます**（既定で有効）。
+1 行の要約では入りきらない項目 — 測位時刻、方位記号、単位文字、ジオイド高、補正情報経過時間、
+基準局 ID、磁気偏差とその方向、ナビゲーションステータス、共分散行列、タイムゾーン — を
+すべて出します。行の先頭は該当タイプの `LATEST` 列に入り、残りは直下に続きます。
+
+`--scroll` 併用時も同じ形で、電文が届いた位置にそのまま複数行で出力されます。
+
+```
+[    0.010] GGA                id="$GPGGA" quality=4 rtk-fixed sats=21 hdop=0.80 diff-age=3 s station="0123"
+             utc=123519.000 (hhmmss 12:35:19.000)
+             lat=  3540.8741700 N =   35.6812362 deg   lon= 13946.0274900 E =   139.7671248 deg
+             alt=40.500 M (MSL)   undulation=36.700 M (geoid separation)
+```
+
+生値と解釈値を併記しています。GGA の緯度経度は `ddmm.mmmm` 形式なので 10 進度への変換値を、
+RMC の `date` は `ddmmyy` なので暦日を、コード値には名前（`quality=4 rtk-fixed`、
+`mode=R rtk-fixed`、`service=GPS|GLONASS`）を並べて表示します。
+
+要約 1 行に戻したい場合は `--compact` を付けてください。
+
+> **UTC 時刻の解釈について:** 仕様書 3.8.4 / 3.8.5 は GGA・RMC の `utc second` を「s」としか
+> 書いておらず、NMEA の `hhmmss.ss` 形式なのか秒数なのかが確定できません。そのため**生値を
+> 必ず表示**したうえで、86400 以上なら `hhmmss`、未満なら 1 日の経過秒として解釈した値を
+> 併記しています。実機の値を見て、どちらが正しいかを確認してください。
+
+## フレームを自分で作る
 
 疑似センサや単体テストの中身は、次の 4 ステップです。
 
@@ -334,7 +537,7 @@ w.i8(0);                      // タイムゾーン（時）
 w.u8(0);                      // タイムゾーン（分）
 ```
 
-### 疑似センサを自作する
+## 疑似センサを自作する
 
 用途に合わせて作り直す場合は [`examples/rsf_mock_sensor.cpp`](examples/rsf_mock_sensor.cpp) を
 下敷きにしてください。構造は次の 3 つだけです。
@@ -355,55 +558,13 @@ sensor.send(rsf::DataType::kImu, payload, stamp);
 記録したデータを再生する疑似センサにしたい場合は、`make*()` の代わりにファイルから
 読んだ値を構造体に詰めれば、残りの経路はそのまま使えます。
 
-### テストの中で使う
+## テストの中で使う
 
 ソケットまで含めた疎通を検証したい場合は、テスト内の `MockSensor`
 （[`tests/test_rsf_library.cpp`](tests/test_rsf_library.cpp) の `testClientOverLoopback`）が
 最小の実装例です。127.0.0.1 の空きポート（ポート 0 を bind して OS に選ばせる）で待ち受け、
 フレームを送り、クライアントが返してきたコマンドを検証します。テストが待ち続けないよう、
 accept にタイムアウトを入れてあります。
-
-## 仕様書と実機ファームウェアの差異について
-
-仕様書 C-42-04636 と、既存の `hokuyo_spel_master` ドライバ（実機で動作していた実装）とで、
-記述が食い違う箇所が 3 つあります。**どちらが実機の動作かは未確認**のため、
-両方を受け付けたうえで、実際に届いたフレームから判定する作りにしています。
-
-| 箇所 | 仕様書 | 既存ドライバ | 本ライブラリの扱い |
-| --- | --- | --- | --- |
-| ヘッダ数値のバイトオーダー | リトルエンディアン (3.1) | ネットワークバイトオーダー | CRC が一致する方を自動判定 |
-| メッセージ長 `length` | CRC 部を含まない (3.1) | CRC 部を含む | 同上 |
-| 点群ペイロード | `24 byte × N` のみ (3.8.2) | 先頭に点数 (Uint32) が付く | 長さから一意に判別（`4 + 24N` は 24 の倍数にならないため衝突しない） |
-
-`FrameParser` は 8 通りの組み合わせを CRC で検証し、3 フレーム連続で一致した形式を採用して以後は
-その形式のみで解釈します（`ParserOptions::layout_confirmations`）。
-
-受信だけでは判定できないケースが 1 つあります。起動直後、こちらが送る `START_STREAMING` の形式が
-実機と違うとセンサが応答せず、ストリームが始まらないため判定材料がありません。この場合
-`Client` は `layout_probe_interval`（既定 750 ms）ごとに形式を変えて起動コマンドを再送します。
-
-**実機で形式が確定したら、production では自動判定を切って固定することを推奨します。**
-そのほうが、通信異常を別形式として解釈してしまう余地がなくなり、異常が異常として現れます。
-
-```cpp
-config.parser.layout = rsf::specificationLayout();  // または rsf::legacyLayout()
-config.parser.auto_detect_layout = false;
-```
-
-`rsf_driver --layout spec` / `--layout legacy` で、どちらが実機の形式かを確認できます。
-
-## 将来の 3D Viewer (Web) に向けて
-
-- コアライブラリは ROS にもレンダリングにも依存しないので、ビューワのバックエンド
-  （TCP → WebSocket 中継サーバなど）にそのまま組み込めます。
-- `types.hpp` の構造体はプレーンなデータのみで、JSON 化や GPU バッファへの転送が容易です。
-  `PointCloud::points` は 24 byte 固定長の配列なので、そのままバイナリで転送できます。
-- `ClientCallbacks::on_frame` で復号前の生フレームを取得できます。記録や、フレームをそのまま
-  中継したい場合に使います。
-- `FrameParser` は入力がバイト列であればよいので、WebAssembly ビルドでも動作します
-  （ソケット層 `tcp_socket.*` のみプラットフォーム依存）。
-- GNSS の緯度経度は `NavSatFix`（10 進度）と `GgaSentence`（`ddmm.mmmm`、`latitudeDegrees()` で
-  10 進度に変換）の 2 系統があります。地図表示には 10 進度を使ってください。
 
 ## 単体テスト
 
@@ -517,3 +678,17 @@ int main() {
 
 テスト内の `makeFrame()` ヘルパは `rsf::encodeFrame()` でセンサ側と同じフレームを組み立てて
 います。書き方は「[実機なしで動かす](#実機なしで動かす)」を参照してください。
+
+## 将来の 3D Viewer (Web) に向けて
+
+- コアライブラリは ROS にもレンダリングにも依存しないので、ビューワのバックエンド
+  （TCP → WebSocket 中継サーバなど）にそのまま組み込めます。
+- `types.hpp` の構造体はプレーンなデータのみで、JSON 化や GPU バッファへの転送が容易です。
+  `PointCloud::points` は 24 byte 固定長の配列なので、そのままバイナリで転送できます。
+- `ClientCallbacks::on_frame` で復号前の生フレームを取得できます。記録や、フレームをそのまま
+  中継したい場合に使います。
+- `FrameParser` は入力がバイト列であればよいので、WebAssembly ビルドでも動作します
+  （ソケット層 `tcp_socket.*` のみプラットフォーム依存）。
+- GNSS の緯度経度は `NavSatFix`（10 進度）と `GgaSentence`（`ddmm.mmmm`、`latitudeDegrees()` で
+  10 進度に変換）の 2 系統があります。地図表示には 10 進度を使ってください。
+

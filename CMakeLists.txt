@@ -68,8 +68,9 @@ endif()
 
 if(RSF_BUILD_EXAMPLES)
   # rsf_driver streams from a sensor; rsf_mock_sensor stands in for one, so the
-  # pair can be run against each other with no hardware present.
-  foreach(example rsf_driver rsf_mock_sensor)
+  # pair can be run against each other with no hardware present. rsf_soak is the
+  # same stream watched for hours instead of looked at, for stability runs.
+  foreach(example rsf_driver rsf_mock_sensor rsf_soak)
     add_executable(${example} examples/${example}.cpp)
     target_link_libraries(${example} PRIVATE rsf_library)
     target_compile_features(${example} PRIVATE cxx_std_17)
@@ -79,6 +80,15 @@ if(RSF_BUILD_EXAMPLES)
       target_compile_options(${example} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
   endforeach()
+
+  # rsf_soak reads its own working set, handle count and CPU time.
+  if(WIN32)
+    target_link_libraries(rsf_soak PRIVATE psapi)
+  endif()
+  if(MSVC)
+    # The CSV file is written with std::fopen, which MSVC deprecates.
+    target_compile_definitions(rsf_soak PRIVATE _CRT_SECURE_NO_WARNINGS)
+  endif()
 endif()
 
 # ******************** Tests ********************
@@ -105,7 +115,7 @@ if(RSF_INSTALL)
   install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
   if(RSF_BUILD_EXAMPLES)
-    install(TARGETS rsf_driver rsf_mock_sensor RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS rsf_driver rsf_mock_sensor rsf_soak RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
 
   install(EXPORT rsf_libraryTargets

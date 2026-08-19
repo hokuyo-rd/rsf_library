@@ -180,6 +180,7 @@ class Client {
   bool sendCommandWithLayout(CommandType command, const std::uint8_t* payload,
                              std::size_t payload_size, const FrameLayout& layout);
   bool sendStartupCommands(const FrameLayout& layout);
+  const FrameLayout& startupLayout() const;
   void probeLayoutIfStalled();
   void setState(ConnectionState state);
   void log(LogLevel level, const std::string& message);

@@ -94,15 +94,16 @@ bool Client::connect() {
   }
 
   // The peer may be a different firmware build than the last one, so the
-  // detected layout must not carry over.
+  // detected layout must not carry over. `probe_index_` is deliberately kept:
+  // it remembers which dialect the startup commands last went out in, so a
+  // reconnect to the same sensor does not have to rediscover it.
   parser_.reset();
-  probe_index_ = 0;
   last_frame_time_ = std::chrono::steady_clock::now();
 
   setState(ConnectionState::kConnected);
   log(LogLevel::kInfo, "connected to " + socket_.peer());
 
-  if (!sendStartupCommands(parser_.layout())) {
+  if (!sendStartupCommands(startupLayout())) {
     log(LogLevel::kError, "failed to send the startup commands");
     closeSocket(false);
     return false;
@@ -199,6 +200,16 @@ bool Client::sendStartupCommands(const FrameLayout& layout) {
   return true;
 }
 
+// The dialect the startup commands are framed in. While detection is running
+// this walks the candidate list; with detection off the configured layout is
+// authoritative.
+const FrameLayout& Client::startupLayout() const {
+  if (!config_.parser.auto_detect_layout || probe_layouts_.empty()) {
+    return parser_.layout();
+  }
+  return probe_layouts_[probe_index_ % probe_layouts_.size()];
+}
+
 void Client::probeLayoutIfStalled() {
   if (config_.layout_probe_interval.count() <= 0 || !config_.parser.auto_detect_layout) {
     return;
@@ -207,6 +218,15 @@ void Client::probeLayoutIfStalled() {
     return;
   }
   if (probe_layouts_.size() < 2) {
+    return;
+  }
+  // Once frames have been decoded the dialect is known to be understood by both
+  // ends, so a gap in the stream is the sensor pausing and not a startup
+  // command that was framed wrongly. Probing on from here would re-send
+  // START_STREAMING in dialects this firmware does not accept every time the
+  // stream goes quiet for longer than the probe interval, which over a long run
+  // means a steady trickle of commands and the WARN replies they provoke.
+  if (parser_.layoutResolved()) {
     return;
   }
 
@@ -220,9 +240,24 @@ void Client::probeLayoutIfStalled() {
   // dialect, which the receive path cannot detect while the stream is silent.
   probe_index_ = (probe_index_ + 1) % probe_layouts_.size();
   const FrameLayout& layout = probe_layouts_[probe_index_];
-  log(LogLevel::kWarn, "no data yet, re-sending the startup commands with " + toString(layout));
-
   last_frame_time_ = now;
+
+  // The next dialect is tried on a new connection, not this one. A command
+  // framed in a dialect the sensor does not speak has a length field it reads
+  // byte-swapped, which leaves it waiting for a payload of some absurd size;
+  // everything sent afterwards is swallowed as that payload and no further
+  // command is ever seen. Observed on an RSF-X001 speaking the legacy dialect:
+  // one specification-dialect command at the head of the connection, and the
+  // sensor stays silent no matter which dialect follows it.
+  if (config_.auto_reconnect) {
+    log(LogLevel::kWarn, "no data yet, reconnecting to send the startup commands with " +
+                             toString(layout));
+    closeSocket(false);
+    next_connect_attempt_ = now;  // the probe is deliberate, so retry at once
+    return;
+  }
+
+  log(LogLevel::kWarn, "no data yet, re-sending the startup commands with " + toString(layout));
   sendStartupCommands(layout);
 }
 
