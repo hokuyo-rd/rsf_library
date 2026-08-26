@@ -6,19 +6,34 @@
 // storage format ROS 2 bags use from Iron onwards and an optional one in
 // Humble (`--storage mcap`).
 //
-// The file this produces is a complete, self-describing MCAP:
+// The file this produces is a complete, self-describing MCAP. Nothing is ever
+// compressed - that is what keeps the writer free of any external dependency -
+// but there are two layouts, and they differ in whether the messages are
+// indexed:
 //
-//   magic, Header,
-//   Schema*, Channel*, Message*,          <- the data section
-//   DataEnd,
-//   Schema*, Channel*, Statistics,        <- the summary section
-//   SummaryOffset*, Footer, magic
+//   chunked (the default)              unchunked (setChunked(false))
+//   ---------------------------------  ---------------------------------
+//   magic, Header,                     magic, Header,
+//   Schema*, Channel*,                 Schema*, Channel*, Message*,
+//   (Chunk, MessageIndex*)*,
+//   DataEnd,                           DataEnd,
+//   Schema*, Channel*, ChunkIndex*,    Schema*, Channel*,
+//   Statistics,                        Statistics,
+//   SummaryOffset*, Footer, magic      SummaryOffset*, Footer, magic
 //
-// Messages are written uncompressed and unchunked, which keeps the writer free
-// of any compression dependency and lets a recording survive a crash: every
-// byte up to the point of failure is a valid record, and the mcap tooling can
-// recover such a file. The summary section is what `ros2 bag info` and Foxglove
-// read to list topics and counts without scanning the whole file.
+// The index is what lets a reader find a message by time instead of scanning:
+// rosbag2 asks for its messages in receive timestamp order and warns that it
+// cannot ("attempted to read in receive timestamp order with no message index")
+// when the bag has none, Foxglove needs it to scrub, and `ros2 bag play
+// --start-offset` needs it to seek.
+//
+// The unchunked layout is what this writer produced before, and it buys
+// crash resistance for it: messages go straight to the file, so every byte up
+// to the point of failure is a valid record. A chunk, in contrast, is held in
+// memory until it reaches kDefaultChunkSize, so a recording killed outright
+// loses whatever had not been flushed. Both layouts are readable by any MCAP
+// tool, and both carry the summary section that `ros2 bag info` reads to list
+// topics and counts without scanning the whole file.
 
 #pragma once
 
@@ -35,6 +50,11 @@ constexpr const char* kMcapProfileRos2 = "ros2";
 constexpr const char* kMcapEncodingRos2Msg = "ros2msg";
 constexpr const char* kMcapEncodingCdr = "cdr";
 
+// A chunk is flushed once its records reach this size. Large enough that the
+// per chunk index stays small next to the messages, small enough that a
+// recording killed outright loses little.
+constexpr std::uint64_t kDefaultChunkSize = 4 * 1024 * 1024;
+
 class McapWriter {
  public:
   McapWriter() = default;
@@ -48,6 +68,13 @@ class McapWriter {
   bool open(const std::string& path, const std::string& profile, const std::string& library,
             std::string& error);
   bool isOpen() const { return file_ != nullptr; }
+
+  // Chooses the layout, before open(); ignored afterwards. Chunked output is
+  // indexed and seekable, unchunked output survives a crash. `chunk_size` is
+  // the threshold at which a chunk is flushed.
+  void setChunked(bool chunked, std::uint64_t chunk_size = kDefaultChunkSize);
+  bool chunked() const { return chunked_; }
+  std::uint64_t chunkCount() const { return chunk_indexes_.size(); }
   const std::string& path() const { return path_; }
 
   // Registers a message definition. Returns the schema id, or 0 on failure.
@@ -70,7 +97,9 @@ class McapWriter {
 
   std::uint64_t messageCount() const { return message_count_; }
   std::uint64_t messageCountFor(std::uint16_t channel_id) const;
-  std::uint64_t bytesWritten() const { return offset_; }
+  // The buffered chunk counts too, or a size limit would only notice a
+  // recording growing one chunk at a time.
+  std::uint64_t bytesWritten() const { return offset_ + chunk_.size(); }
   // Nanoseconds since the epoch, over the messages written so far.
   std::uint64_t startTime() const { return message_count_ > 0 ? start_time_ : 0; }
   std::uint64_t endTime() const { return end_time_; }
@@ -93,10 +122,25 @@ class McapWriter {
     std::uint64_t message_count = 0;
   };
 
+  // What the summary needs to know about one flushed chunk.
+  struct ChunkIndex {
+    std::uint64_t start_time = 0;
+    std::uint64_t end_time = 0;
+    std::uint64_t chunk_offset = 0;   // of the Chunk record, from the file start
+    std::uint64_t chunk_length = 0;   // opcode and length prefix included
+    std::uint64_t records_size = 0;   // the uncompressed records inside it
+    std::uint64_t index_length = 0;   // the MessageIndex records following it
+    // Channel id to the offset of that channel's MessageIndex record.
+    std::vector<std::pair<std::uint16_t, std::uint64_t>> index_offsets;
+  };
+
   bool writeRecord(std::uint8_t opcode, const std::vector<std::uint8_t>& body);
   bool writeRaw(const void* data, std::size_t size);
   void appendSchemaRecord(const Schema& schema, std::vector<std::uint8_t>& body) const;
   void appendChannelRecord(const Channel& channel, std::vector<std::uint8_t>& body) const;
+  // Writes the buffered chunk and its MessageIndex records. A no-op when
+  // nothing is buffered, so it is safe to call on close.
+  bool flushChunk();
   bool writeSummary();
 
   std::FILE* file_ = nullptr;
@@ -110,6 +154,16 @@ class McapWriter {
   std::uint64_t message_count_ = 0;
   std::uint64_t start_time_ = 0;
   std::uint64_t end_time_ = 0;
+
+  bool chunked_ = true;
+  std::uint64_t chunk_size_ = kDefaultChunkSize;
+  // The records of the chunk being filled, already framed as MCAP records.
+  std::vector<std::uint8_t> chunk_;
+  std::uint64_t chunk_start_time_ = 0;
+  std::uint64_t chunk_end_time_ = 0;
+  // Per channel, the (log_time, offset into chunk_) pairs of its messages.
+  std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> chunk_index_;
+  std::vector<ChunkIndex> chunk_indexes_;
 };
 
 }  // namespace rsf

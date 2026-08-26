@@ -4,10 +4,13 @@
 # anywhere means "no limit".
 
 recorder:
-  output_dir: "../../records"     # where the run directory is created
+  output_dir: "records"     # where the run directory is created
   name: "rsf_%Y%m%d_%H%M%S"  # strftime, so runs sort by start time
   formats: [text, mcap]       # either or both
   ros_distro: jazzy           # metadata.yaml flavour: humble or jazzy
+  chunked: true               # index the mcap so readers can seek by time;
+                              # false writes every message straight out instead,
+                              # which loses nothing if the recorder is killed
   duration: 0                 # stop the whole recording after this long
   max_messages: 0             # ... or after this many messages
   max_size_mb: 0              # ... or once the bag reaches this size

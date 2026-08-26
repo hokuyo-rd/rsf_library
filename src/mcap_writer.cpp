@@ -18,6 +18,9 @@ constexpr std::uint8_t kOpFooter = 0x02;
 constexpr std::uint8_t kOpSchema = 0x03;
 constexpr std::uint8_t kOpChannel = 0x04;
 constexpr std::uint8_t kOpMessage = 0x05;
+constexpr std::uint8_t kOpChunk = 0x06;
+constexpr std::uint8_t kOpMessageIndex = 0x07;
+constexpr std::uint8_t kOpChunkIndex = 0x08;
 constexpr std::uint8_t kOpStatistics = 0x0B;
 constexpr std::uint8_t kOpSummaryOffset = 0x0E;
 constexpr std::uint8_t kOpDataEnd = 0x0F;
@@ -51,10 +54,27 @@ void putBytes(std::vector<std::uint8_t>& out, const std::string& value) {
   out.insert(out.end(), value.begin(), value.end());
 }
 
+// A record framed into a buffer rather than onto the file, which is how the
+// records inside a chunk are built.
+void appendRecord(std::vector<std::uint8_t>& out, std::uint8_t opcode,
+                  const std::vector<std::uint8_t>& body) {
+  out.push_back(opcode);
+  putU64(out, static_cast<std::uint64_t>(body.size()));
+  out.insert(out.end(), body.begin(), body.end());
+}
+
 }  // namespace
 
 McapWriter::~McapWriter() {
   close();
+}
+
+void McapWriter::setChunked(bool chunked, std::uint64_t chunk_size) {
+  if (file_ != nullptr) {
+    return;  // the layout is fixed once the file exists
+  }
+  chunked_ = chunked;
+  chunk_size_ = chunk_size > 0 ? chunk_size : kDefaultChunkSize;
 }
 
 bool McapWriter::open(const std::string& path, const std::string& profile,
@@ -74,6 +94,11 @@ bool McapWriter::open(const std::string& path, const std::string& profile,
   message_count_ = 0;
   start_time_ = 0;
   end_time_ = 0;
+  chunk_.clear();
+  chunk_index_.clear();
+  chunk_indexes_.clear();
+  chunk_start_time_ = 0;
+  chunk_end_time_ = 0;
 
   if (!writeRaw(kMagic, sizeof(kMagic))) {
     error = last_error_;
@@ -224,7 +249,42 @@ bool McapWriter::write(std::uint16_t channel_id, std::uint32_t sequence, std::ui
   if (data != nullptr && size > 0) {
     body.insert(body.end(), data, data + size);
   }
-  if (!writeRecord(kOpMessage, body)) {
+
+  bool flush = false;
+  if (chunked_) {
+    // The offset the index will point at is where this record starts inside
+    // the chunk, so it has to be taken before the record is appended.
+    const std::uint64_t offset_in_chunk = chunk_.size();
+    appendRecord(chunk_, kOpMessage, body);
+
+    std::vector<std::uint8_t>* entries = nullptr;
+    for (std::pair<std::uint16_t, std::vector<std::uint8_t>>& entry : chunk_index_) {
+      if (entry.first == channel_id) {
+        entries = &entry.second;
+        break;
+      }
+    }
+    if (entries == nullptr) {
+      chunk_index_.push_back(
+          std::pair<std::uint16_t, std::vector<std::uint8_t>>(channel_id, std::vector<std::uint8_t>()));
+      entries = &chunk_index_.back().second;
+    }
+    putU64(*entries, log_time);
+    putU64(*entries, offset_in_chunk);
+
+    if (offset_in_chunk == 0) {
+      chunk_start_time_ = log_time;
+      chunk_end_time_ = log_time;
+    } else {
+      if (log_time < chunk_start_time_) {
+        chunk_start_time_ = log_time;
+      }
+      if (log_time > chunk_end_time_) {
+        chunk_end_time_ = log_time;
+      }
+    }
+    flush = chunk_.size() >= chunk_size_;
+  } else if (!writeRecord(kOpMessage, body)) {
     return false;
   }
 
@@ -237,6 +297,55 @@ bool McapWriter::write(std::uint16_t channel_id, std::uint32_t sequence, std::ui
     end_time_ = log_time;
   }
   ++message_count_;
+  return flush ? flushChunk() : true;
+}
+
+bool McapWriter::flushChunk() {
+  if (chunk_.empty()) {
+    return true;
+  }
+
+  ChunkIndex index;
+  index.start_time = chunk_start_time_;
+  index.end_time = chunk_end_time_;
+  index.records_size = chunk_.size();
+  index.chunk_offset = offset_;
+
+  std::vector<std::uint8_t> body;
+  body.reserve(chunk_.size() + 64);
+  putU64(body, chunk_start_time_);
+  putU64(body, chunk_end_time_);
+  putU64(body, chunk_.size());     // uncompressed_size
+  putU32(body, 0);                 // uncompressed_crc, left at "not computed"
+  putString(body, std::string());  // an empty compression name means none
+  putU64(body, chunk_.size());     // the length of the records that follow
+  body.insert(body.end(), chunk_.begin(), chunk_.end());
+  if (!writeRecord(kOpChunk, body)) {
+    return false;
+  }
+  index.chunk_length = offset_ - index.chunk_offset;
+
+  // One MessageIndex per channel present in the chunk, immediately after it.
+  // The ChunkIndex records where each of them landed.
+  const std::uint64_t index_start = offset_;
+  for (const std::pair<std::uint16_t, std::vector<std::uint8_t>>& entry : chunk_index_) {
+    index.index_offsets.push_back(
+        std::pair<std::uint16_t, std::uint64_t>(entry.first, offset_));
+    body.clear();
+    putU16(body, entry.first);
+    putU32(body, static_cast<std::uint32_t>(entry.second.size()));
+    body.insert(body.end(), entry.second.begin(), entry.second.end());
+    if (!writeRecord(kOpMessageIndex, body)) {
+      return false;
+    }
+  }
+  index.index_length = offset_ - index_start;
+
+  chunk_indexes_.push_back(index);
+  chunk_.clear();
+  chunk_index_.clear();
+  chunk_start_time_ = 0;
+  chunk_end_time_ = 0;
   return true;
 }
 
@@ -248,6 +357,11 @@ std::uint64_t McapWriter::messageCountFor(std::uint16_t channel_id) const {
 }
 
 bool McapWriter::writeSummary() {
+  // Whatever is still buffered belongs in the data section, before it ends.
+  if (!flushChunk()) {
+    return false;
+  }
+
   std::vector<std::uint8_t> body;
 
   // DataEnd closes the data section. The CRC is left at zero, which the
@@ -279,6 +393,33 @@ bool McapWriter::writeSummary() {
   }
   const std::uint64_t channels_length = offset_ - channels_start;
 
+  // The chunk indexes are the seekable part of the summary: they say which
+  // time range lives in which chunk, and where that chunk's per channel
+  // message index is.
+  const std::uint64_t chunk_indexes_start = offset_;
+  for (const ChunkIndex& index : chunk_indexes_) {
+    body.clear();
+    putU64(body, index.start_time);
+    putU64(body, index.end_time);
+    putU64(body, index.chunk_offset);
+    putU64(body, index.chunk_length);
+    std::vector<std::uint8_t> offsets;
+    for (const std::pair<std::uint16_t, std::uint64_t>& entry : index.index_offsets) {
+      putU16(offsets, entry.first);
+      putU64(offsets, entry.second);
+    }
+    putU32(body, static_cast<std::uint32_t>(offsets.size()));
+    body.insert(body.end(), offsets.begin(), offsets.end());
+    putU64(body, index.index_length);
+    putString(body, std::string());  // uncompressed, as in the Chunk record
+    putU64(body, index.records_size);  // compressed_size
+    putU64(body, index.records_size);  // uncompressed_size
+    if (!writeRecord(kOpChunkIndex, body)) {
+      return false;
+    }
+  }
+  const std::uint64_t chunk_indexes_length = offset_ - chunk_indexes_start;
+
   const std::uint64_t statistics_start = offset_;
   body.clear();
   putU64(body, message_count_);
@@ -286,7 +427,7 @@ bool McapWriter::writeSummary() {
   putU32(body, static_cast<std::uint32_t>(channels_.size()));
   putU32(body, 0);  // attachment_count
   putU32(body, 0);  // metadata_count
-  putU32(body, 0);  // chunk_count, this writer does not chunk
+  putU32(body, static_cast<std::uint32_t>(chunk_indexes_.size()));
   putU64(body, startTime());
   putU64(body, end_time_);
   {
@@ -309,8 +450,9 @@ bool McapWriter::writeSummary() {
     std::uint8_t opcode;
     std::uint64_t start;
     std::uint64_t length;
-  } groups[3] = {{kOpSchema, schemas_start, schemas_length},
+  } groups[4] = {{kOpSchema, schemas_start, schemas_length},
                  {kOpChannel, channels_start, channels_length},
+                 {kOpChunkIndex, chunk_indexes_start, chunk_indexes_length},
                  {kOpStatistics, statistics_start, statistics_length}};
   for (const auto& group : groups) {
     if (group.length == 0) {

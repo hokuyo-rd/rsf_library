@@ -445,6 +445,11 @@ bool parseRecorderConfig(const std::string& text, RecorderConfig& config, std::s
         error = errorAt(line_number, "ros_distro expects humble or jazzy");
         return false;
       }
+    } else if (key == "chunked") {
+      if (!parseBool(value, parsed.chunked)) {
+        error = errorAt(line_number, "chunked expects true or false");
+        return false;
+      }
     } else if (key == "duration") {
       if (!parseSeconds(value, parsed.duration)) {
         error = errorAt(line_number, "duration expects seconds, or 30s / 5m / 1h");
@@ -544,6 +549,9 @@ std::string defaultRecorderConfigText() {
       "  name: \"rsf_%Y%m%d_%H%M%S\"  # strftime, so runs sort by start time\n"
       "  formats: [text, mcap]       # either or both\n"
       "  ros_distro: jazzy           # metadata.yaml flavour: humble or jazzy\n"
+      "  chunked: true               # index the mcap so readers can seek by time;\n"
+      "                              # false writes every message straight out instead,\n"
+      "                              # which loses nothing if the recorder is killed\n"
       "  duration: 0                 # stop the whole recording after this long\n"
       "  max_messages: 0             # ... or after this many messages\n"
       "  max_size_mb: 0              # ... or once the bag reaches this size\n"

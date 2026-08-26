@@ -89,6 +89,13 @@ struct RecorderConfig {
 
   RosDistro distro = RosDistro::kJazzy;
 
+  // Chunked MCAP carries a message index, which is what lets rosbag2 read a
+  // bag in receive timestamp order, Foxglove scrub it, and `ros2 bag play
+  // --start-offset` seek. Turn it off to get the older unchunked layout, where
+  // every message reaches the file immediately and a recording that is killed
+  // outright loses nothing.
+  bool chunked = true;
+
   // Limits over the whole recording; 0 means no limit.
   double duration = 0.0;
   std::uint64_t max_messages = 0;

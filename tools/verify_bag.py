@@ -35,6 +35,9 @@ OP_FOOTER = 0x02
 OP_SCHEMA = 0x03
 OP_CHANNEL = 0x04
 OP_MESSAGE = 0x05
+OP_CHUNK = 0x06
+OP_MESSAGE_INDEX = 0x07
+OP_CHUNK_INDEX = 0x08
 OP_STATISTICS = 0x0B
 OP_SUMMARY_OFFSET = 0x0E
 OP_DATA_END = 0x0F
@@ -45,6 +48,9 @@ OP_NAMES = {
     OP_SCHEMA: "Schema",
     OP_CHANNEL: "Channel",
     OP_MESSAGE: "Message",
+    OP_CHUNK: "Chunk",
+    OP_MESSAGE_INDEX: "MessageIndex",
+    OP_CHUNK_INDEX: "ChunkIndex",
     OP_STATISTICS: "Statistics",
     OP_SUMMARY_OFFSET: "SummaryOffset",
     OP_DATA_END: "DataEnd",
@@ -120,21 +126,29 @@ def verify_structure(mcap_path):
     first_time = {}
     last_time = {}
     seen_ops = {}
+    chunk_offsets = []
     statistics = None
     profile = None
     library = None
 
-    offset = len(MAGIC)
-    end = len(data) - len(MAGIC)
-    while offset + 9 <= end:
-        opcode = data[offset]
-        length = struct.unpack_from("<Q", data, offset + 1)[0]
-        body_start = offset + 9
-        body_end = body_start + length
-        if body_end > len(data):
-            problems.append(f"レコードが途中で切れている (offset {offset})")
-            break
-        body = data[body_start:body_end]
+    def walk(start, end):
+        """レコード列を前から読む。Chunk の中身も同じ手順で読み進める。"""
+        offset = start
+        while offset + 9 <= end:
+            opcode = data[offset]
+            length = struct.unpack_from("<Q", data, offset + 1)[0]
+            body_start = offset + 9
+            body_end = body_start + length
+            if body_end > end:
+                problems.append(f"レコードが途中で切れている (offset {offset})")
+                return
+            if not handle_record(opcode, data[body_start:body_end], body_start):
+                return
+            offset = body_end
+
+    def handle_record(opcode, body, body_start):
+        """1 レコードを処理する。False を返すと読み取りを打ち切る。"""
+        nonlocal profile, library, statistics
         seen_ops[opcode] = seen_ops.get(opcode, 0) + 1
 
         if opcode == OP_HEADER:
@@ -163,6 +177,28 @@ def verify_structure(mcap_path):
             last_time[channel_id] = log_time
             if channel_id not in channels:
                 problems.append(f"未登録のチャンネル {channel_id} にメッセージがある")
+        elif opcode == OP_CHUNK:
+            # チャンクの中身は同じレコード列なので、そのまま読み進める。
+            # 中身の位置はファイル先頭からの絶対オフセットで持っておく。
+            cursor = Cursor(body)
+            cursor.u64()  # message_start_time
+            cursor.u64()  # message_end_time
+            cursor.u64()  # uncompressed_size
+            cursor.u32()  # uncompressed_crc
+            compression = cursor.string()
+            if compression:
+                problems.append(f"圧縮チャンクには未対応 (compression={compression!r})")
+                return True
+            records_length = cursor.u64()
+            records_start = body_start + cursor.offset
+            walk(records_start, records_start + records_length)
+        elif opcode == OP_CHUNK_INDEX:
+            cursor = Cursor(body)
+            cursor.u64()  # message_start_time
+            cursor.u64()  # message_end_time
+            chunk_offset = cursor.u64()
+            cursor.u64()  # chunk_length
+            chunk_offsets.append(chunk_offset)
         elif opcode == OP_STATISTICS:
             cursor = Cursor(body)
             statistics = {
@@ -176,9 +212,10 @@ def verify_structure(mcap_path):
                 "message_end_time": cursor.u64(),
             }
         elif opcode == OP_FOOTER:
-            break
+            return False
+        return True
 
-        offset = body_end
+    walk(len(MAGIC), len(data) - len(MAGIC))
 
     if seen_ops.get(OP_HEADER, 0) != 1:
         problems.append("Header レコードがちょうど 1 つではない")
@@ -196,6 +233,28 @@ def verify_structure(mcap_path):
         problems.append(
             "Statistics のメッセージ数 {} が実際の {} と一致しない".format(
                 statistics["message_count"], total))
+
+    # チャンク化して書いた場合、索引が揃っていないと rosbag2 は受信時刻順に
+    # 読めず、file order へフォールバックする。
+    chunks = seen_ops.get(OP_CHUNK, 0)
+    if chunks:
+        if len(chunk_offsets) != chunks:
+            problems.append(
+                "Chunk {} 個に対して ChunkIndex が {} 個しかない".format(
+                    chunks, len(chunk_offsets)))
+        if seen_ops.get(OP_MESSAGE_INDEX, 0) < chunks:
+            problems.append(
+                "MessageIndex が {} 個しかない（Chunk は {} 個）".format(
+                    seen_ops.get(OP_MESSAGE_INDEX, 0), chunks))
+        for chunk_offset in chunk_offsets:
+            if chunk_offset >= len(data) or data[chunk_offset] != OP_CHUNK:
+                problems.append(f"ChunkIndex の指す {chunk_offset} が Chunk ではない")
+        if statistics is not None and statistics["chunk_count"] != chunks:
+            problems.append(
+                "Statistics の chunk_count {} が実際の {} と一致しない".format(
+                    statistics["chunk_count"], chunks))
+    elif statistics is not None and statistics["chunk_count"] != 0:
+        problems.append("Chunk がないのに Statistics の chunk_count が 0 ではない")
 
     for channel_id, (topic, schema_id, encoding) in channels.items():
         if encoding != "cdr":
@@ -218,6 +277,8 @@ def verify_structure(mcap_path):
         "first_time": first_time,
         "last_time": last_time,
         "statistics": statistics,
+        "chunks": seen_ops.get(OP_CHUNK, 0),
+        "message_indexes": seen_ops.get(OP_MESSAGE_INDEX, 0),
     }
     return problems, summary
 
@@ -229,6 +290,11 @@ def print_structure(mcap_path, summary):
     if statistics:
         span = (statistics["message_end_time"] - statistics["message_start_time"]) / 1e9
         print(f"  メッセージ {statistics['message_count']} 件 / {span:.1f} 秒")
+    if summary["chunks"]:
+        print("  レイアウト: チャンク {} 個、MessageIndex {} 個（時刻順に読める）".format(
+            summary["chunks"], summary["message_indexes"]))
+    else:
+        print("  レイアウト: チャンクなし（索引が無いので rosbag2 は file order で読む）")
     print()
     print(f"  {'TOPIC':<28} {'TYPE':<36} {'COUNT':>8}  {'Hz':>7}")
     for channel_id in sorted(summary["channels"]):

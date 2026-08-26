@@ -135,6 +135,7 @@ bool Recorder::open(std::string& error) {
   if (config_.mcap) {
     mcap_path_ = join(directory_, bag_name_ + "_0.mcap");
     const std::string library = std::string("rsf_library ") + versionString();
+    mcap_.setChunked(config_.chunked);
     if (!mcap_.open(mcap_path_, kMcapProfileRos2, library, error)) {
       return false;
     }
@@ -323,12 +324,24 @@ void Recorder::writeMessage(DataType type, const Timestamp& stamp,
     return;
   }
 
-  // A sensor that has not got its time from GNSS yet sends a zero stamp; the
-  // bag still needs a monotonic log time, so the arrival time stands in.
-  const std::uint64_t log_time =
-      stamp.isZero() ? Timestamp::now().toNanoseconds() : stamp.toNanoseconds();
+  // rosbag2 schedules playback from log_time and reads a bag in the order the
+  // messages were written, so log_time has to be the arrival time, exactly as
+  // `ros2 bag record` writes it. The sensor stamp cannot serve: a stream that
+  // has not got its time from GNSS yet sends a zero stamp, and the first
+  // messages after a connection carry a stale one - a single message stamped
+  // minutes before the run begins makes `ros2 bag play` sit out that whole gap
+  // before it publishes anything, and it will not answer Ctrl+C while it does.
+  // The sensor stamp is kept as publish_time, and the message header inside the
+  // CDR payload still carries it untouched.
+  std::uint64_t log_time = Timestamp::now().toNanoseconds();
+  if (log_time < last_log_time_) {
+    // A step back in the system clock must not make the bag unplayable either.
+    log_time = last_log_time_;
+  }
+  const std::uint64_t publish_time = stamp.isZero() ? log_time : stamp.toNanoseconds();
 
-  if (mcap_.write(state.channel, state.sequence++, log_time, log_time, cdr.data(), cdr.size())) {
+  if (mcap_.write(state.channel, state.sequence++, log_time, publish_time, cdr.data(),
+                  cdr.size())) {
     if (first_log_time_ == 0 || log_time < first_log_time_) {
       first_log_time_ = log_time;
     }

@@ -1324,11 +1324,72 @@ std::uint64_t readLeU64(const std::vector<std::uint8_t>& buffer, std::size_t off
   return value;
 }
 
+std::uint32_t readLeU32(const std::vector<std::uint8_t>& buffer, std::size_t offset) {
+  std::uint32_t value = 0;
+  for (int i = 3; i >= 0; --i) {
+    value = (value << 8) | buffer[offset + static_cast<std::size_t>(i)];
+  }
+  return value;
+}
+
+// What a reader finds in a bag. Chunk records are walked into, so the same
+// call describes a chunked file and an unchunked one.
+struct McapContents {
+  int records[256] = {};  // indexed by opcode
+  std::vector<std::uint64_t> log_times;
+  std::vector<std::uint64_t> publish_times;
+  bool walked_to_the_end = false;
+};
+
+void walkMcapRecords(const std::vector<std::uint8_t>& buffer, std::size_t begin, std::size_t end,
+                     McapContents& contents) {
+  std::size_t offset = begin;
+  while (offset + 9 <= end) {
+    const std::uint8_t opcode = buffer[offset];
+    const std::uint64_t length = readLeU64(buffer, offset + 1);
+    const std::size_t body = offset + 9;
+    if (body + length > end) {
+      return;
+    }
+    ++contents.records[opcode];
+    if (opcode == 0x05) {
+      contents.log_times.push_back(readLeU64(buffer, body + 6));
+      contents.publish_times.push_back(readLeU64(buffer, body + 14));
+    } else if (opcode == 0x06) {
+      // Chunk: start, end, uncompressed_size, crc, compression, then the
+      // records themselves behind their own length.
+      const std::uint32_t compression = readLeU32(buffer, body + 28);
+      const std::size_t records = body + 28 + 4 + compression + 8;
+      const std::uint64_t records_length = readLeU64(buffer, body + 28 + 4 + compression);
+      walkMcapRecords(buffer, records, records + static_cast<std::size_t>(records_length),
+                      contents);
+    }
+    offset = body + static_cast<std::size_t>(length);
+    if (opcode == 0x02) {
+      contents.walked_to_the_end = true;
+      return;
+    }
+  }
+}
+
+McapContents readMcap(const std::string& path) {
+  const std::vector<std::uint8_t> file = readFile(path);
+  McapContents contents;
+  if (file.size() > 16) {
+    walkMcapRecords(file, 8, file.size() - 8, contents);
+  }
+  return contents;
+}
+
+// The unchunked layout: every message is a record of its own in the data
+// section, which is what makes a killed recording readable up to its last byte.
 void testMcapWriter() {
   const std::string path = "rsf_test_output.mcap";
   rsf::McapWriter writer;
   std::string error;
+  writer.setChunked(false);
   CHECK(writer.open(path, rsf::kMcapProfileRos2, "rsf_library test", error));
+  CHECK(!writer.chunked());
 
   const std::uint16_t schema =
       writer.addSchema("std_msgs/msg/String", rsf::kMcapEncodingRos2Msg, "string data\n");
@@ -1399,11 +1460,80 @@ void testMcapWriter() {
   CHECK(data_end_count == 1);
   CHECK(statistics_count == 1);
   CHECK(footer_count == 1);
+  // Schemas, channels and statistics, with no chunk index to point at.
   CHECK(summary_offsets == 3);
+  CHECK(writer.chunkCount() == 0);
   // Schemas and channels appear once in the data section and once in the
   // summary, which is what makes the summary usable on its own.
   CHECK(schema_count == 2);
   CHECK(channel_count == 2);
+
+  std::remove(path.c_str());
+}
+
+// The chunked layout: messages go into Chunk records, each followed by one
+// MessageIndex per channel, and the summary gains a ChunkIndex for each. That
+// index is what rosbag2 looks for when it reads in receive timestamp order,
+// and what it warns about the absence of.
+void testMcapWriterChunked() {
+  const std::string path = "rsf_test_chunked.mcap";
+  rsf::McapWriter writer;
+  std::string error;
+  // A chunk size small enough that a handful of messages fills several.
+  writer.setChunked(true, 256);
+  CHECK(writer.open(path, rsf::kMcapProfileRos2, "rsf_library test", error));
+  CHECK(writer.chunked());
+
+  const std::uint16_t schema =
+      writer.addSchema("std_msgs/msg/String", rsf::kMcapEncodingRos2Msg, "string data\n");
+  const std::uint16_t first = writer.addChannel("/rsf/one", schema, rsf::kMcapEncodingCdr);
+  const std::uint16_t second = writer.addChannel("/rsf/two", schema, rsf::kMcapEncodingCdr);
+
+  // 131 bytes per record against a 256 byte chunk, so a chunk fills every two
+  // messages and an odd count leaves one buffered for close() to deal with.
+  std::vector<std::uint8_t> payload(100, 0x7F);
+  const int count = 21;
+  for (int i = 0; i < count; ++i) {
+    const std::uint64_t stamp = 1000 + static_cast<std::uint64_t>(i);
+    const std::uint16_t channel = (i % 2 == 0) ? first : second;
+    CHECK(writer.write(channel, static_cast<std::uint32_t>(i), stamp, stamp, payload.data(),
+                       payload.size()));
+  }
+  CHECK(writer.messageCount() == 21);
+  CHECK(writer.startTime() == 1000);
+  CHECK(writer.endTime() == 1020);
+  const std::uint64_t chunks = writer.chunkCount();
+  CHECK(chunks > 1);  // the messages did not all land in one chunk
+  CHECK(writer.close());
+  // The message still buffered was flushed by close(), not dropped.
+  CHECK(writer.chunkCount() == chunks + 1);
+
+  const McapContents contents = readMcap(path);
+  CHECK(contents.walked_to_the_end);
+  CHECK(contents.records[0x01] == 1);  // Header
+  CHECK(contents.records[0x02] == 1);  // Footer
+  CHECK(contents.records[0x0F] == 1);  // DataEnd
+  CHECK(contents.records[0x0B] == 1);  // Statistics
+
+  // Every message is inside a chunk, and every chunk is indexed.
+  CHECK(contents.log_times.size() == 21);
+  CHECK(contents.records[0x06] == static_cast<int>(writer.chunkCount()));
+  CHECK(contents.records[0x08] == static_cast<int>(writer.chunkCount()));
+  // Both channels appear in a chunk, so no chunk holds fewer indexes than it
+  // has channels, and none holds more than the two that exist.
+  CHECK(contents.records[0x07] >= contents.records[0x06]);
+  CHECK(contents.records[0x07] <= 2 * contents.records[0x06]);
+  // Schemas and channels stay outside the chunks, once in the data section and
+  // once in the summary, so a reader can resolve a channel before it decodes.
+  CHECK(contents.records[0x03] == 2);
+  CHECK(contents.records[0x04] == 4);
+  // Schemas, channels, chunk indexes, statistics.
+  CHECK(contents.records[0x0E] == 4);
+
+  for (std::size_t i = 0; i < contents.log_times.size(); ++i) {
+    CHECK(contents.log_times[i] == 1000 + i);
+    CHECK(contents.publish_times[i] == 1000 + i);
+  }
 
   std::remove(path.c_str());
 }
@@ -1417,6 +1547,7 @@ void testRecorderConfigParsing() {
       "  name: run_%Y\n"
       "  formats: [mcap]\n"
       "  ros_distro: humble\n"
+      "  chunked: false\n"
       "  duration: 5m\n"
       "  max_size_mb: 10\n"
       "\n"
@@ -1443,6 +1574,7 @@ void testRecorderConfigParsing() {
   CHECK(config.name == "run_%Y");
   CHECK(config.mcap && !config.text);
   CHECK(config.distro == rsf::RosDistro::kHumble);
+  CHECK(!config.chunked);
   CHECK_NEAR(config.duration, 300.0, 1e-9);
   CHECK(config.max_bytes == 10000000u);
   CHECK(config.frames.lidar == "my_lidar");
@@ -1466,6 +1598,14 @@ void testRecorderConfigParsing() {
 
   // The shipped default configuration has to parse, or --write-config would
   // hand out a broken file.
+  // Indexed output is the default, so a bag is seekable unless asked otherwise.
+  rsf::RecorderConfig untouched;
+  CHECK(untouched.chunked);
+  CHECK(rsf::parseRecorderConfig("recorder:\n  chunked: false\n", untouched, reason));
+  CHECK(!untouched.chunked);
+  CHECK(!rsf::parseRecorderConfig("recorder:\n  chunked: maybe\n", rejected, reason));
+  CHECK(reason.find("true or false") != std::string::npos);
+
   rsf::RecorderConfig defaults;
   CHECK(rsf::parseRecorderConfig(rsf::defaultRecorderConfigText(), defaults, reason));
 
@@ -1542,6 +1682,85 @@ void testRecorderRules() {
   std::remove(metadata_path.c_str());
 }
 
+// rosbag2 plays a bag by its MCAP log_time and reads this writer's files in
+// the order they were written, so the recorder has to stamp log_time with the
+// arrival time rather than with what the sensor sent. The sensor's own clock
+// will not do: the first messages after a connection carry a stale stamp, and
+// one message stamped minutes before the run starts makes `ros2 bag play` wait
+// out that whole gap - publishing nothing and ignoring Ctrl+C - before the rest
+// of the bag appears.
+void testRecorderLogTimesArePlayable() {
+  rsf::RecorderConfig config;
+  config.output_dir = "rsf_test_records";
+  config.name = "log_times";
+  config.text = false;
+  config.mcap = true;
+  for (unsigned i = rsf::kMinDataType; i <= rsf::kMaxDataType; ++i) {
+    config.rules[i].enabled = false;
+  }
+  config.rule(rsf::DataType::kImu).enabled = true;
+
+  rsf::Recorder recorder(config);
+  std::string error;
+  CHECK(recorder.open(error));
+
+  // Stamps as a sensor sends them at the start of a run: one from ten minutes
+  // ago, one that walks backwards, and one that has no time at all yet.
+  const std::uint64_t stale = 1774483200ULL;
+  const std::uint64_t stamps[4] = {stale, stale + 600, stale + 1, 0};
+  rsf::Imu sample;
+  sample.linear_acceleration.z = 9.81f;
+  for (const std::uint64_t seconds : stamps) {
+    sample.stamp.sec = static_cast<std::uint32_t>(seconds);
+    sample.stamp.nsec = 0;
+    recorder.recordImu(sample);
+  }
+
+  const std::string mcap_path = recorder.mcapPath();
+  const std::string metadata_path = recorder.directory() + "/metadata.yaml";
+  recorder.close();
+
+  const McapContents contents = readMcap(mcap_path);
+  const std::vector<std::uint64_t>& log_times = contents.log_times;
+  const std::vector<std::uint64_t>& publish_times = contents.publish_times;
+  CHECK(contents.walked_to_the_end);
+  CHECK(log_times.size() == 4);
+
+  // Written in arrival order, so a reader that walks the file walks the clock.
+  for (std::size_t i = 1; i < log_times.size(); ++i) {
+    CHECK(log_times[i] >= log_times[i - 1]);
+  }
+
+  // Every log time is the arrival time, whatever the sensor claimed. A minute
+  // of slack keeps this from turning into a timing test.
+  const std::uint64_t now = rsf::Timestamp::now().toNanoseconds();
+  const std::uint64_t minute = 60ULL * rsf::Timestamp::kNanosPerSecond;
+  for (const std::uint64_t log_time : log_times) {
+    CHECK(log_time + minute > now && log_time < now + minute);
+  }
+  // The whole bag spans the run, not the ten minutes between the stamps.
+  CHECK(log_times.back() - log_times.front() < minute);
+
+  // The sensor stamp is not thrown away; it stays as publish_time, and a zero
+  // stamp falls back to the arrival time so that nothing sits at the epoch.
+  CHECK(publish_times[0] == stale * rsf::Timestamp::kNanosPerSecond);
+  CHECK(publish_times[1] == (stale + 600) * rsf::Timestamp::kNanosPerSecond);
+  CHECK(publish_times[2] == (stale + 1) * rsf::Timestamp::kNanosPerSecond);
+  CHECK(publish_times[3] == log_times[3]);
+
+  // metadata.yaml has to agree, or `ros2 bag play` waits on the stale time
+  // before it opens the file at all.
+  const std::vector<std::uint8_t> metadata = readFile(metadata_path);
+  const std::string metadata_text(metadata.begin(), metadata.end());
+  char expected[64];
+  std::snprintf(expected, sizeof(expected), "nanoseconds_since_epoch: %llu",
+                static_cast<unsigned long long>(log_times.front()));
+  CHECK(metadata_text.find(expected) != std::string::npos);
+
+  std::remove(mcap_path.c_str());
+  std::remove(metadata_path.c_str());
+}
+
 void testRecorderAttachChainsCallbacks() {
   rsf::RecorderConfig config;
   config.output_dir = "rsf_test_records";
@@ -1604,8 +1823,10 @@ int main() {
   testCdrPointCloud();
   testRos2Registry();
   testMcapWriter();
+  testMcapWriterChunked();
   testRecorderConfigParsing();
   testRecorderRules();
+  testRecorderLogTimesArePlayable();
   testRecorderAttachChainsCallbacks();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);

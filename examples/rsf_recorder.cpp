@@ -51,6 +51,8 @@ struct Options {
   std::string formats;
   std::string distro;
   double duration = -1.0;
+  // -1 leaves the configuration alone, 0 and 1 override it.
+  int chunked = -1;
   bool start_rsf = true;
   bool quiet = false;
   bool help = false;
@@ -93,6 +95,8 @@ void printUsage(const char* program) {
       "  --formats LIST       override the formats, e.g. text or mcap or text,mcap\n"
       "  --distro NAME        metadata.yaml flavour: humble or jazzy\n"
       "  --duration SPEC      stop after 3600, 90s, 30m, 8h ...\n"
+      "  --no-chunks          write the mcap without a message index, so that a\n"
+      "                       recording killed outright loses nothing\n"
       "  --no-rsf             record sensor data only, without position estimation\n"
       "  --quiet              only print the final summary\n"
       "  --help               show this message\n",
@@ -130,6 +134,8 @@ bool parseArguments(int argc, char** argv, Options& options) {
         std::fprintf(stderr, "unrecognised --duration value: %s\n", argv[i]);
         return false;
       }
+    } else if (argument == "--no-chunks") {
+      options.chunked = 0;
     } else if (argument == "--no-rsf") {
       options.start_rsf = false;
     } else if (argument == "--quiet") {
@@ -154,6 +160,9 @@ bool applyOverrides(const Options& options, rsf::RecorderConfig& config, std::st
   }
   if (options.duration >= 0.0) {
     config.duration = options.duration;
+  }
+  if (options.chunked >= 0) {
+    config.chunked = options.chunked != 0;
   }
   if (!options.distro.empty() && !rsf::parseRosDistro(options.distro, config.distro)) {
     error = "unknown --distro value: " + options.distro;
