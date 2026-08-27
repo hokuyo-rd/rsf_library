@@ -297,10 +297,17 @@ bool parseRecorderConfig(const std::string& text, RecorderConfig& config, std::s
   std::size_t position = 0;
   while (position <= text.size()) {
     const std::size_t newline = text.find('\n', position);
-    const std::string raw_line =
+    std::string raw_line =
         text.substr(position, newline == std::string::npos ? std::string::npos : newline - position);
     position = newline == std::string::npos ? text.size() + 1 : newline + 1;
     ++line_number;
+
+    // A file saved with CRLF endings reads the same as one with LF: without
+    // this, every blank line would still hold a lone carriage return and be
+    // rejected as a malformed "key: value" pair.
+    while (!raw_line.empty() && raw_line.back() == '\r') {
+      raw_line.pop_back();
+    }
 
     if (raw_line.find('\t') != std::string::npos) {
       error = errorAt(line_number, "tabs are not allowed for indentation");
