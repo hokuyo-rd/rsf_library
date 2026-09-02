@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <csignal>
 #include <string>
@@ -289,6 +290,36 @@ class MockSensor {
     std::printf("waiting for a client on port %u...\n", static_cast<unsigned>(options_.port));
     std::fflush(stdout);
 
+    // Waiting in select() rather than in accept() itself, so that Ctrl-C is
+    // noticed while no client has arrived. A blocking accept() would not do:
+    // std::signal() installs the handler with SA_RESTART on Linux, so the call
+    // resumes after the signal and g_stop is never read again.
+    for (;;) {
+      if (g_stop.load()) {
+        return false;
+      }
+
+      fd_set readable;
+      FD_ZERO(&readable);
+      FD_SET(listener_, &readable);
+      timeval slice{};
+      slice.tv_usec = 200000;  // 200 ms, short enough to feel immediate
+
+      const int ready = ::select(static_cast<int>(listener_) + 1, &readable, nullptr, nullptr,
+                                 &slice);
+      if (ready > 0) {
+        break;
+      }
+      if (ready < 0) {
+#ifndef _WIN32
+        if (errno == EINTR) {
+          continue;  // a signal arrived; the loop re-reads g_stop
+        }
+#endif
+        return false;
+      }
+    }
+
     client_ = ::accept(listener_, nullptr, nullptr);
     if (client_ == kInvalidSocket) {
       return false;
@@ -297,9 +328,22 @@ class MockSensor {
     const int yes = 1;
     ::setsockopt(client_, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes),
                  sizeof(yes));
+
+    // A send timeout keeps writeAll() from parking forever on a client that has
+    // stopped reading, which is the other way a Ctrl-C could go unnoticed.
+#ifdef _WIN32
+    const DWORD send_timeout = 200;
+    ::setsockopt(client_, SOL_SOCKET, SO_SNDTIMEO,
+                 reinterpret_cast<const char*>(&send_timeout), sizeof(send_timeout));
+#else
+    timeval send_timeout{};
+    send_timeout.tv_usec = 200000;
+    ::setsockopt(client_, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+#endif
     parser_.reset();
     streaming_ = false;
     estimating_ = false;
+    frames_sent_ = 0;
     std::printf("client connected\n");
     std::fflush(stdout);
     return true;
@@ -313,8 +357,10 @@ class MockSensor {
                      sequence_[index]++, payload.empty() ? nullptr : payload.data(), payload.size(),
                      options_.layout, frame_);
 
+    ++frames_sent_;
+
     // Optional corruption, so that a client's resynchronisation can be tested.
-    if (options_.drop_crc > 0 && (++frames_sent_ % options_.drop_crc) == 0) {
+    if (options_.drop_crc > 0 && (frames_sent_ % options_.drop_crc) == 0) {
       frame_[frame_.size() - 1] ^= 0xFF;
     }
 
@@ -381,6 +427,17 @@ class MockSensor {
   std::uint64_t framesSent() const { return frames_sent_; }
 
  private:
+  // True when the last send() failed only because the socket timeout expired or
+  // a signal interrupted it, rather than because the client has gone.
+  static bool wouldBlock() {
+#ifdef _WIN32
+    const int error = ::WSAGetLastError();
+    return error == WSAETIMEDOUT || error == WSAEWOULDBLOCK || error == WSAEINTR;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+  }
+
   bool writeAll(const std::uint8_t* data, std::size_t size) {
     const char* cursor = reinterpret_cast<const char*>(data);
     std::size_t remaining = size;
@@ -391,6 +448,9 @@ class MockSensor {
       const ssize_t written = ::send(client_, cursor, remaining, MSG_NOSIGNAL);
 #endif
       if (written <= 0) {
+        if (wouldBlock() && !g_stop.load()) {
+          continue;  // the client is not draining fast enough; keep trying
+        }
         return false;
       }
       cursor += written;
