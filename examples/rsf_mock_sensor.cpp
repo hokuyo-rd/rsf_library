@@ -81,6 +81,11 @@ struct Options {
   std::size_t points = 28800;  // points per point cloud
   rsf::FrameLayout layout = rsf::specificationLayout();
   int drop_crc = 0;  // corrupt every n-th frame, to exercise resynchronisation
+  // Offset applied to every outgoing timestamp, in seconds. Reproduces a sensor
+  // whose clock is not synchronised with the host - the RSF-X001 runs about
+  // 0.7 s behind when it has no GNSS fix - so that a client's handling of that
+  // can be exercised without waiting for the hardware to misbehave.
+  double clock_skew = 0.0;
   bool help = false;
 };
 
@@ -437,6 +442,8 @@ void printUsage(const char* program) {
       "\n"
       "  --port PORT      port to listen on (default %u)\n"
       "  --rate FACTOR    scale every output rate (default 1.0; 0.01 slows it right down)\n"
+      "  --clock-skew S   shift every timestamp by S seconds, to imitate a sensor\n"
+      "                   whose clock is not synchronised with the host\n"
       "  --points N       points per point cloud (default 28800)\n"
       "  --layout MODE    spec (default) or legacy wire dialect\n"
       "  --drop-crc N     corrupt every N-th frame, to exercise client resynchronisation\n"
@@ -454,6 +461,8 @@ bool parseArguments(int argc, char** argv, Options& options) {
       return true;
     } else if (argument == "--port" && has_value) {
       options.port = static_cast<std::uint16_t>(std::atoi(argv[++i]));
+    } else if (argument == "--clock-skew" && has_value) {
+      options.clock_skew = std::atof(argv[++i]);
     } else if (argument == "--rate" && has_value) {
       options.rate = std::atof(argv[++i]);
       if (options.rate <= 0.0) {
@@ -530,7 +539,12 @@ int main(int argc, char** argv) {
     while (connected && !g_stop.load()) {
       const auto now = std::chrono::steady_clock::now();
       const double t = std::chrono::duration<double>(now - started).count();
-      const rsf::Timestamp stamp = rsf::Timestamp::now();
+      rsf::Timestamp stamp = rsf::Timestamp::now();
+      if (options.clock_skew != 0.0) {
+        const double shifted = stamp.toSeconds() + options.clock_skew;
+        stamp = rsf::Timestamp::fromNanoseconds(
+            static_cast<std::uint64_t>(shifted > 0.0 ? shifted * 1e9 : 0.0));
+      }
 
       if (!sensor.pollCommands()) {
         break;

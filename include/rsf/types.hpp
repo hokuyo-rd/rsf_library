@@ -47,7 +47,11 @@ Vector3f toRollPitchYaw(const Quaternionf& q);
 // Covariance matrices are row major 6x6 over (x, y, z, roll, pitch, yaw) and
 // (vx, vy, vz, wx, wy, wz) respectively.
 struct Odometry {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
   DataType source = DataType::kSwitchOdom;
 
   Vector3f position;                       // m
@@ -72,7 +76,11 @@ struct PointXYZIT {
 };
 
 struct PointCloud {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
   std::vector<PointXYZIT> points;
 };
 
@@ -109,7 +117,11 @@ std::string gnssServiceToString(std::uint16_t service);
 
 // Payload of kFix and kSwitchFix (section 3.8.3, 100 bytes).
 struct NavSatFix {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
   DataType source = DataType::kFix;
 
   double latitude = 0.0;   // degree, north positive
@@ -140,7 +152,11 @@ const char* toString(GgaQuality quality);
 
 // Payload of kGga (section 3.8.4, 66 bytes).
 struct GgaSentence {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
 
   std::string message_id;    // e.g. "$GPGGA"
   double utc_second = 0.0;   // s
@@ -180,7 +196,11 @@ const char* rmcModeName(char mode);
 
 // Payload of kRmc (section 3.8.5, 75 bytes).
 struct RmcSentence {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
 
   std::string message_id;
   double utc_second = 0.0;
@@ -204,7 +224,11 @@ struct RmcSentence {
 
 // Payload of kZda (section 3.8.6, 16 bytes).
 struct ZdaSentence {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
 
   std::string message_id;
   std::uint32_t utc_second = 0;
@@ -224,7 +248,11 @@ struct ZdaSentence {
 // orientation quaternion and all covariance matrices are declared unsupported
 // by the specification and are reported as transmitted.
 struct Imu {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
 
   Quaternionf orientation;      // unsupported
   Vector3f angular_velocity;    // rad/s
@@ -294,7 +322,11 @@ SourceInfo toSourceInfo(std::uint8_t diagnostic_value, DataType type);
 
 // Payload of kDiagnosticsArray (section 3.8.10, 43 bytes).
 struct Diagnostics {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
 
   std::uint32_t ip_address_raw = 0;  // as transmitted
   std::string ip_address;            // dotted quad, octets in wire order
@@ -328,7 +360,11 @@ struct Diagnostics {
 // Common carrier for kSwitchOdomState, kSwitchOdomType, kSwitchFixState and
 // kSwitchFixType, keeping the raw text alongside the parsed value.
 struct TextStatus {
+  // The timestamp to use. Which clock it comes from is set by
+  // ClientConfig::stamp_source; sensor_stamp always keeps the wire value.
   Timestamp stamp;
+  // The timestamp the sensor put on the wire, whatever stamp_source says.
+  Timestamp sensor_stamp;
   DataType source = DataType::kSwitchOdomState;
   std::string text;
 };

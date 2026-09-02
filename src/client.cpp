@@ -19,6 +19,16 @@ const char* toString(ConnectionState state) {
   return "unknown";
 }
 
+const char* toString(StampSource source) {
+  switch (source) {
+    case StampSource::kSensor:
+      return "sensor";
+    case StampSource::kReceive:
+      return "receive";
+  }
+  return "unknown";
+}
+
 const char* toString(LogLevel level) {
   switch (level) {
     case LogLevel::kDebug:
@@ -263,6 +273,86 @@ void Client::probeLayoutIfStalled() {
 
 // ******************** Dispatch ********************
 
+namespace {
+
+// Moves every point's acquisition time by `shift_ns`, keeping a cloud whose
+// header has been restamped internally consistent.
+void shiftPointTimes(PointCloud& cloud, std::int64_t shift_ns) {
+  if (shift_ns == 0) {
+    return;
+  }
+  for (PointXYZIT& point : cloud.points) {
+    const auto original = static_cast<std::int64_t>(
+        static_cast<std::uint64_t>(point.sec) * Timestamp::kNanosPerSecond + point.nsec);
+    const std::int64_t moved = original + shift_ns;
+    const Timestamp t =
+        Timestamp::fromNanoseconds(moved > 0 ? static_cast<std::uint64_t>(moved) : 0);
+    point.sec = t.sec;
+    point.nsec = t.nsec;
+  }
+}
+
+}  // namespace
+
+// Follows the sensor-to-host offset using the smallest (arrival - sensor stamp)
+// seen in each window. Transport latency only ever adds to that difference, so
+// the minimum of a window is the sample least polluted by it.
+void Client::updateClockOffset(const Timestamp& sensor_stamp) {
+  const auto arrival = static_cast<std::int64_t>(receive_stamp_.toNanoseconds());
+  const auto sensor = static_cast<std::int64_t>(sensor_stamp.toNanoseconds());
+  const std::int64_t sample = arrival - sensor;
+
+  if (!clock_offset_valid_) {
+    clock_offset_ns_ = sample;
+    offset_window_min_ = sample;
+    offset_window_start_ = receive_stamp_;
+    clock_offset_valid_ = true;
+    return;
+  }
+
+  if (sample < offset_window_min_) {
+    offset_window_min_ = sample;
+  }
+
+  const auto window_start = static_cast<std::int64_t>(offset_window_start_.toNanoseconds());
+  if (arrival - window_start < kOffsetWindowNs) {
+    return;
+  }
+
+  const std::int64_t delta = offset_window_min_ - clock_offset_ns_;
+  if (delta > kOffsetJumpNs || delta < -kOffsetJumpNs) {
+    // A step this large is a clock being set on one side, not drift.
+    clock_offset_ns_ = offset_window_min_;
+  } else if (delta > kOffsetSlewNs) {
+    clock_offset_ns_ += kOffsetSlewNs;
+  } else if (delta < -kOffsetSlewNs) {
+    clock_offset_ns_ -= kOffsetSlewNs;
+  } else {
+    clock_offset_ns_ = offset_window_min_;
+  }
+
+  offset_window_min_ = sample;
+  offset_window_start_ = receive_stamp_;
+}
+
+Timestamp Client::stampFor(const FrameView& frame) {
+  // receive_stamp_ is zero until the first read completes, and a frame with no
+  // usable wire stamp has nothing to shift; fall back to the wire value rather
+  // than handing out an epoch timestamp.
+  if (config_.stamp_source == StampSource::kSensor || receive_stamp_.isZero()) {
+    return frame.header.stamp;
+  }
+  if (frame.header.stamp.isZero()) {
+    return receive_stamp_;
+  }
+
+  updateClockOffset(frame.header.stamp);
+
+  const auto shifted =
+      static_cast<std::int64_t>(frame.header.stamp.toNanoseconds()) + clock_offset_ns_;
+  return Timestamp::fromNanoseconds(shifted > 0 ? static_cast<std::uint64_t>(shifted) : 0);
+}
+
 void Client::handleOdometry(const FrameView& frame) {
   if (!callbacks_.on_odometry) {
     return;
@@ -273,7 +363,8 @@ void Client::handleOdometry(const FrameView& frame) {
     ++stats_.decode_errors;
     return;
   }
-  odometry.stamp = frame.header.stamp;
+  odometry.stamp = stampFor(frame);
+  odometry.sensor_stamp = frame.header.stamp;
   odometry.source = frame.dataType();
   callbacks_.on_odometry(odometry);
 }
@@ -288,7 +379,8 @@ void Client::handleNavSatFix(const FrameView& frame) {
     ++stats_.decode_errors;
     return;
   }
-  fix.stamp = frame.header.stamp;
+  fix.stamp = stampFor(frame);
+  fix.sensor_stamp = frame.header.stamp;
   fix.source = frame.dataType();
   callbacks_.on_nav_sat_fix(fix);
 }
@@ -308,7 +400,8 @@ void Client::handleTextStatus(const FrameView& frame) {
   }
 
   TextStatus status;
-  status.stamp = frame.header.stamp;
+  status.stamp = stampFor(frame);
+  status.sensor_stamp = frame.header.stamp;
   status.source = type;
   status.text = text_;
 
@@ -330,7 +423,13 @@ void Client::dispatchData(const FrameView& frame) {
     case DataType::kHokuyoCloud2:
       if (callbacks_.on_point_cloud) {
         if (decode::pointCloud(frame.payload, frame.payload_size, cloud_)) {
-          cloud_.stamp = frame.header.stamp;
+          cloud_.stamp = stampFor(frame);
+          cloud_.sensor_stamp = frame.header.stamp;
+          // Each point carries its own acquisition time, used for motion
+          // compensation. Moving only the header would leave the message
+          // describing two different clocks, so the points move with it.
+          shiftPointTimes(cloud_, static_cast<std::int64_t>(cloud_.stamp.toNanoseconds()) -
+                                      static_cast<std::int64_t>(frame.header.stamp.toNanoseconds()));
           callbacks_.on_point_cloud(cloud_);
         } else {
           std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -343,7 +442,8 @@ void Client::dispatchData(const FrameView& frame) {
       if (callbacks_.on_imu) {
         Imu imu;
         if (decode::imu(frame.payload, frame.payload_size, imu)) {
-          imu.stamp = frame.header.stamp;
+          imu.stamp = stampFor(frame);
+          imu.sensor_stamp = frame.header.stamp;
           callbacks_.on_imu(imu);
         } else {
           std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -361,7 +461,8 @@ void Client::dispatchData(const FrameView& frame) {
       if (callbacks_.on_gga) {
         GgaSentence sentence;
         if (decode::gga(frame.payload, frame.payload_size, sentence)) {
-          sentence.stamp = frame.header.stamp;
+          sentence.stamp = stampFor(frame);
+          sentence.sensor_stamp = frame.header.stamp;
           callbacks_.on_gga(sentence);
         } else {
           std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -374,7 +475,8 @@ void Client::dispatchData(const FrameView& frame) {
       if (callbacks_.on_rmc) {
         RmcSentence sentence;
         if (decode::rmc(frame.payload, frame.payload_size, sentence)) {
-          sentence.stamp = frame.header.stamp;
+          sentence.stamp = stampFor(frame);
+          sentence.sensor_stamp = frame.header.stamp;
           callbacks_.on_rmc(sentence);
         } else {
           std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -387,7 +489,8 @@ void Client::dispatchData(const FrameView& frame) {
       if (callbacks_.on_zda) {
         ZdaSentence sentence;
         if (decode::zda(frame.payload, frame.payload_size, sentence)) {
-          sentence.stamp = frame.header.stamp;
+          sentence.stamp = stampFor(frame);
+          sentence.sensor_stamp = frame.header.stamp;
           callbacks_.on_zda(sentence);
         } else {
           std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -407,7 +510,8 @@ void Client::dispatchData(const FrameView& frame) {
       if (callbacks_.on_diagnostics) {
         Diagnostics diagnostics;
         if (decode::diagnostics(frame.payload, frame.payload_size, diagnostics)) {
-          diagnostics.stamp = frame.header.stamp;
+          diagnostics.stamp = stampFor(frame);
+          diagnostics.sensor_stamp = frame.header.stamp;
           callbacks_.on_diagnostics(diagnostics);
         } else {
           std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -483,6 +587,10 @@ bool Client::spinOnce(std::chrono::milliseconds timeout) {
 
   switch (status) {
     case IoStatus::kOk:
+      // Read once here rather than per frame: every frame completed by this
+      // batch of bytes arrived at the same instant, and sharing one reading
+      // keeps their stamps ordered exactly as the wire delivered them.
+      receive_stamp_ = Timestamp::now();
       break;
 
     case IoStatus::kTimeout:

@@ -77,6 +77,7 @@ struct Options {
   bool start_rsf = true;
   double duration = 0.0;  // 0 runs until interrupted
   std::string layout = "auto";
+  std::string stamp = "sensor";
   // Record while displaying. `record_config` may stay empty, in which case the
   // built-in defaults of rsf::RecorderConfig apply.
   bool record = false;
@@ -648,6 +649,8 @@ void printUsage(const char* program) {
       "  --no-rsf            stream sensor data only, without position estimation\n"
       "  --duration SECONDS  exit after this long (default: run until Ctrl-C)\n"
       "  --layout MODE       auto (default), spec, or legacy wire dialect\n"
+      "  --stamp SOURCE      sensor (default) or receive; receive replaces the\n"
+      "                      sensor timestamp with the host clock on arrival\n"
       "  --record [CONFIG]   also record the stream; CONFIG is a recorder\n"
       "                      configuration file, and without one the defaults\n"
       "                      record every data type (see config/recorder.yaml)\n"
@@ -690,6 +693,8 @@ bool parseArguments(int argc, char** argv, Options& options) {
       options.duration = std::atof(argv[++i]);
     } else if (argument == "--layout" && has_value) {
       options.layout = argv[++i];
+    } else if (argument == "--stamp" && has_value) {
+      options.stamp = argv[++i];
     } else if (argument == "--record") {
       options.record = true;
       // The configuration file is optional, so the next argument is only
@@ -738,6 +743,13 @@ int main(int argc, char** argv) {
     config.parser.auto_detect_layout = false;
   } else if (options.layout != "auto") {
     std::fprintf(stderr, "unknown --layout value: %s\n", options.layout.c_str());
+    return 1;
+  }
+
+  if (options.stamp == "receive") {
+    config.stamp_source = rsf::StampSource::kReceive;
+  } else if (options.stamp != "sensor") {
+    std::fprintf(stderr, "unknown --stamp value: %s\n", options.stamp.c_str());
     return 1;
   }
 

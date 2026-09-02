@@ -49,6 +49,35 @@ enum class LogLevel {
 
 const char* toString(LogLevel level);
 
+// Which clock fills the `stamp` field of the decoded payloads.
+//
+// The sensor stamps every frame with its own clock, and that clock is only as
+// good as whatever disciplines it - on a unit with no GNSS fix it can sit a
+// long way from the host. Measured on an RSF-X001 with no fix, its stamps ran
+// about 0.7 s behind the PC, which is far outside what a navigation stack
+// tolerates.
+enum class StampSource {
+  // The sensor's own clock, as carried in the frame header. Correct as long as
+  // the sensor clock is synchronised with the host.
+  kSensor,
+
+  // The host clock: the sensor's timestamps moved onto it by one shared,
+  // continuously measured offset.
+  //
+  // The offset is applied to every stream alike, which is the part that matters.
+  // Stamping each message with its own arrival time instead looks equivalent and
+  // is not: the sensor stamps a cloud at acquisition, before the odometry it
+  // goes on to produce, whereas arrival time puts the cloud after that odometry.
+  // Measured here, doing it per message moved the point cloud from 22 ms behind
+  // the newest transform to 27 ms ahead, and tf2 lookups went from 6 % failing
+  // to 99 %. Shifting everything by one offset keeps the absolute values on the
+  // host clock while leaving the timing between streams exactly as the sensor
+  // reported it.
+  kReceive,
+};
+
+const char* toString(StampSource source);
+
 struct ClientConfig {
   std::string host = kDefaultHost;
   std::uint16_t port = kDefaultPort;
@@ -75,6 +104,10 @@ struct ClientConfig {
   // which cannot be detected from the receive path alone because nothing is
   // streaming yet. Set to zero to disable probing.
   std::chrono::milliseconds layout_probe_interval{750};
+
+  // Clock used for the `stamp` field of every decoded payload. `sensor_stamp`
+  // carries the wire value either way, so nothing is lost by changing this.
+  StampSource stamp_source = StampSource::kSensor;
 
   std::size_t receive_chunk_size = 64 * 1024;
   bool tcp_no_delay = true;
@@ -166,11 +199,21 @@ class Client {
   bool sendCommand(CommandType command, const std::uint8_t* payload, std::size_t payload_size);
 
   ClientStats stats() const;
+
+  // Current estimate of how far the sensor clock sits from this host's, in
+  // nanoseconds, positive when the sensor is behind. Zero until the first frame
+  // arrives. Worth watching: on a unit with no time reference this drifts.
+  std::int64_t clockOffsetNanoseconds() const { return clock_offset_ns_; }
   // Resolved wire dialect, valid once the first frame has been decoded.
   bool layoutResolved() const { return parser_.layoutResolved(); }
   FrameLayout layout() const { return parser_.layout(); }
 
  private:
+  // The stamp to hand to the callbacks for this frame, per config_.stamp_source.
+  // Updates the clock offset estimate as a side effect, so it is not const.
+  Timestamp stampFor(const FrameView& frame);
+  void updateClockOffset(const Timestamp& sensor_stamp);
+
   void dispatch(const FrameView& frame);
   void dispatchData(const FrameView& frame);
   void handleOdometry(const FrameView& frame);
@@ -208,6 +251,24 @@ class Client {
 
   mutable std::mutex stats_mutex_;
   ClientStats stats_;
+
+  // Host clock read when the current batch of bytes came off the socket.
+  Timestamp receive_stamp_;
+
+  // Sensor-to-host clock offset in nanoseconds, tracked as the smallest
+  // (arrival - sensor stamp) seen in a window: transport latency is always
+  // positive, so the smallest sample sits closest to the true offset.
+  std::int64_t clock_offset_ns_ = 0;
+  bool clock_offset_valid_ = false;
+  std::int64_t offset_window_min_ = 0;
+  Timestamp offset_window_start_;
+
+  static constexpr std::int64_t kOffsetWindowNs = 1000000000;  // re-estimate every second
+  // Beyond this, treat the change as a clock step on one side and follow it at
+  // once instead of easing toward it.
+  static constexpr std::int64_t kOffsetJumpNs = 100000000;  // 100 ms
+  // Otherwise the offset eases, so that published stamps stay monotonic.
+  static constexpr std::int64_t kOffsetSlewNs = 2000000;  // 2 ms per window
 
   std::chrono::steady_clock::time_point next_connect_attempt_{};
   std::chrono::steady_clock::time_point last_frame_time_{};
