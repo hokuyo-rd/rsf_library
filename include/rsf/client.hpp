@@ -95,7 +95,10 @@ struct ClientConfig {
   bool start_rsf_on_connect = true;
 
   // Send STOP_RSF and STOP_STREAMING before closing, leaving the sensor in the
-  // connected state rather than mid-stream.
+  // connected state rather than mid-stream. Only what was actually started is
+  // stopped, whether it was started by `start_*_on_connect` or by a later
+  // sendCommand(), so a caller that drives the state machine itself still gets
+  // a clean shutdown.
   bool stop_on_disconnect = true;
 
   // When no frame has been decoded this long after connecting, the startup
@@ -204,6 +207,11 @@ class Client {
   // nanoseconds, positive when the sensor is behind. Zero until the first frame
   // arrives. Worth watching: on a unit with no time reference this drifts.
   std::int64_t clockOffsetNanoseconds() const { return clock_offset_ns_; }
+
+  // False until enough samples have been seen to settle the offset. While it is
+  // false the payload stamps carry the sensor's own clock, so a consumer that
+  // needs them on the host clock should wait for this.
+  bool clockOffsetReady() const { return clock_offset_valid_; }
   // Resolved wire dialect, valid once the first frame has been decoded.
   bool layoutResolved() const { return parser_.layoutResolved(); }
   FrameLayout layout() const { return parser_.layout(); }
@@ -269,11 +277,27 @@ class Client {
   static constexpr std::int64_t kOffsetJumpNs = 100000000;  // 100 ms
   // Otherwise the offset eases, so that published stamps stay monotonic.
   static constexpr std::int64_t kOffsetSlewNs = 2000000;  // 2 ms per window
+  // Samples are collected for this long before an offset is adopted, so that it
+  // starts from a minimum rather than from one inflated first reading.
+  static constexpr std::int64_t kOffsetWarmupNs = 500000000;  // 500 ms
+  Timestamp warmup_start_;
 
   std::chrono::steady_clock::time_point next_connect_attempt_{};
   std::chrono::steady_clock::time_point last_frame_time_{};
   std::vector<FrameLayout> probe_layouts_;
   std::size_t probe_index_ = 0;
+
+  // What has been started on this connection, so that stop_on_disconnect stops
+  // exactly that. Tracking the commands actually sent, rather than reading the
+  // start_*_on_connect settings, is what lets a caller send START_RSF itself
+  // and still have STOP_RSF go out on the way down. rsf_node2 does exactly
+  // that: it has to see whether position estimation is already running before
+  // it decides to start it.
+  // Atomic because a command may be sent from any thread - rsf_node2 sends
+  // START_RSF from its executor - while closeSocket() reads them on whichever
+  // thread is tearing the connection down.
+  std::atomic<bool> streaming_started_{false};
+  std::atomic<bool> rsf_started_{false};
 };
 
 }  // namespace rsf

@@ -109,6 +109,10 @@ bool Client::connect() {
   // reconnect to the same sensor does not have to rediscover it.
   parser_.reset();
   last_frame_time_ = std::chrono::steady_clock::now();
+  // Nothing has been started over this socket yet, whatever the previous one
+  // left behind.
+  streaming_started_.store(false);
+  rsf_started_.store(false);
 
   setState(ConnectionState::kConnected);
   log(LogLevel::kInfo, "connected to " + socket_.peer());
@@ -129,10 +133,10 @@ void Client::closeSocket(bool graceful) {
   }
 
   if (graceful && config_.stop_on_disconnect) {
-    if (config_.start_rsf_on_connect) {
+    if (rsf_started_.load()) {
       sendCommand(CommandType::kStopRsf);
     }
-    if (config_.start_streaming_on_connect) {
+    if (streaming_started_.load()) {
       sendCommand(CommandType::kStopStreaming);
     }
   }
@@ -183,6 +187,21 @@ bool Client::sendCommandWithLayout(CommandType command, const std::uint8_t* payl
     std::lock_guard<std::mutex> stats_lock(stats_mutex_);
     ++stats_.commands_sent;
   }
+
+  // Remember what is running, so stop_on_disconnect stops exactly that. Tracked
+  // from the commands that actually went out rather than from the
+  // start_*_on_connect settings, so a caller driving the state machine itself
+  // still gets a clean shutdown. RESET_RSF leaves estimation running, being
+  // STOP_RSF and START_RSF back to back.
+  switch (command) {
+    case CommandType::kStartStreaming: streaming_started_.store(true); break;
+    case CommandType::kStopStreaming:  streaming_started_.store(false); break;
+    case CommandType::kStartRsf:
+    case CommandType::kResetRsf:       rsf_started_.store(true); break;
+    case CommandType::kStopRsf:        rsf_started_.store(false); break;
+    default: break;
+  }
+
   log(LogLevel::kDebug, std::string("sent ") + toString(command));
   return true;
 }
@@ -303,8 +322,22 @@ void Client::updateClockOffset(const Timestamp& sensor_stamp) {
   const std::int64_t sample = arrival - sensor;
 
   if (!clock_offset_valid_) {
-    clock_offset_ns_ = sample;
-    offset_window_min_ = sample;
+    // Warm-up. Any single sample is an overestimate, since transport latency
+    // only adds to (arrival - sensor stamp), so taking the first one and
+    // correcting later walks the published stamps backwards. Settle on a
+    // minimum first; clockOffsetReady() says when that has happened.
+    if (warmup_start_.isZero()) {
+      warmup_start_ = receive_stamp_;
+      offset_window_min_ = sample;
+    } else if (sample < offset_window_min_) {
+      offset_window_min_ = sample;
+    }
+    const auto since_start = static_cast<std::int64_t>(receive_stamp_.toNanoseconds()) -
+                             static_cast<std::int64_t>(warmup_start_.toNanoseconds());
+    if (since_start < kOffsetWarmupNs) {
+      return;
+    }
+    clock_offset_ns_ = offset_window_min_;
     offset_window_start_ = receive_stamp_;
     clock_offset_valid_ = true;
     return;
@@ -347,6 +380,9 @@ Timestamp Client::stampFor(const FrameView& frame) {
   }
 
   updateClockOffset(frame.header.stamp);
+  if (!clock_offset_valid_) {
+    return frame.header.stamp;
+  }
 
   const auto shifted =
       static_cast<std::int64_t>(frame.header.stamp.toNanoseconds()) + clock_offset_ns_;
